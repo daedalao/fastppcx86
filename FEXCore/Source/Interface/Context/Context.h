@@ -271,6 +271,7 @@ public:
    * @param Thread The internal FEX thread state object
    */
   void DestroyThread(FEXCore::Core::InternalThreadState* Thread) override;
+  void ReleaseDeadThreadResources(FEXCore::Core::InternalThreadState* Thread) override;
 
 #ifndef _WIN32
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;

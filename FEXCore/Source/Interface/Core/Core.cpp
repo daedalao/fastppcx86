@@ -1035,16 +1035,28 @@ ContextImpl::CreateThread(uint64_t InitialRIP, uint64_t StackPointer, const FEXC
   return Thread;
 }
 
-void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
-  // The page may be sitting at PROT_NONE (a deferred signal was armed and never
-  // drained). Restore it before the mapping goes away so nothing that is still
-  // unwinding takes a fault on a dangling address, then release it.
+void ContextImpl::ReleaseDeadThreadResources(FEXCore::Core::InternalThreadState* Thread) {
+  Thread->CurrentFrame->State.L1Pointer = 0;
+  Thread->CurrentFrame->State.L1Mask = 0;
+  Thread->CurrentFrame->Pointers.L2Pointer = 0;
+  Thread->LookupCache.reset();
+
+  Thread->PassManager.reset();
+  Thread->FrontendDecoder.reset();
+  Thread->OpDispatcher.reset();
+  Thread->SymbolBuffer.reset();
+  Thread->CPUBackend.reset();
+
   if (auto* FaultPage = Thread->CurrentFrame->InterruptFaultPagePtr) {
     const size_t PageSize = FEXCore::HostPage::Size();
     FEXCore::Allocator::VirtualProtect(FaultPage, PageSize, Allocator::ProtectOptions::Read | Allocator::ProtectOptions::Write);
     Thread->CurrentFrame->InterruptFaultPagePtr = nullptr;
     ::munmap(FaultPage, PageSize);
   }
+}
+
+void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+  ReleaseDeadThreadResources(Thread);
   delete Thread;
 }
 
@@ -2080,6 +2092,10 @@ void ContextImpl::SoftInvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Le
 void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.is_write_owned(), "CodeInvalidationMutex needs to be unique_locked here");
 
+  if (!Thread->LookupCache.get()) [[unlikely]] {
+    return;
+  }
+
   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
   Thread->FrontendDecoder->ResetExecutableRangeCache();
@@ -2116,6 +2132,9 @@ void ContextImpl::ScrubThreadLookupCacheForLazySMC(FEXCore::Core::InternalThread
   // reached via the InterruptFaultPage poke at every block entry, including
   // the return-block entry a shadow RET fast path lands on. So no stale host
   // trampoline outlives the scrub's drain window.
+  if (!Thread->LookupCache.get()) [[unlikely]] {
+    return;
+  }
   Thread->LookupCache->ScrubForLazySMC();
 }
 
@@ -2124,6 +2143,9 @@ void ContextImpl::ArmLazySMCDrainPending(FEXCore::Core::InternalThreadState* Thr
   // called for a thread other than the caller, so it must not touch anything
   // that thread owns exclusively — only the drain-pending flag, which is a
   // std::atomic<bool> written relaxed.
+  if (!Thread->LookupCache.get()) [[unlikely]] {
+    return;
+  }
   Thread->LookupCache->ArmLazySMCDrainPending();
 }
 
@@ -2134,6 +2156,9 @@ void ContextImpl::SettleLazySMCDrainIfPending(FEXCore::Core::InternalThreadState
   // block-entry boundary (the poke is the block's first instruction), so guest
   // state is consistent and the drain's lock acquisition is as legal here as
   // it is on the lookup slow path.
+  if (!Thread->LookupCache.get()) [[unlikely]] {
+    return;
+  }
   if (Thread->LookupCache->TakeLazySMCDrainPending()) {
     if (auto* LazyCount = SyscallHandler->LazySMCDirtyCount; LazyCount && LazyCount->load(std::memory_order_acquire) != 0) {
       SyscallHandler->DrainLazySMCInvalidations(Thread);

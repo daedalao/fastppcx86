@@ -1363,6 +1363,11 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
   auto Frame = Thread->CurrentFrame;
 
   if (SignalReason == SignalEvent::Pause) {
+    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
+      Thread->ProtectInterruptFaultPage(true);
+      return true;
+    }
+
     // Store our thread state so we can come back to this
     StoreThreadState(Thread, Signal, ucontext);
 
@@ -1390,6 +1395,17 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
   }
 
   if (SignalReason == SignalEvent::Stop) {
+    if (Frame->ReturningStackLocation == 0 || ThreadObject->ThreadInfo.IsZombie.load() ||
+        ThreadObject->ExitingProcess.load(std::memory_order_acquire)) {
+      ThreadObject->SignalReason.store(SignalEvent::Nothing);
+      return true;
+    }
+
+    if (Frame->State.DeferredSignalRefCount.Load() != 0) {
+      Thread->ProtectInterruptFaultPage(true);
+      return true;
+    }
+
     // Our thread is stopping
     // We don't care about anything at this point
     // Set the stack to our starting location when we entered the core and get out safely
@@ -1649,6 +1665,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // (one more relaxed load) when this thread owes nothing.
       if (FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->SMCLazyInvalActive()) {
         Thread->CTX->SettleLazySMCDrainIfPending(Thread);
+      }
+
+      const SignalEvent PendingReason = ThreadObject->SignalReason.load();
+      if (PendingReason == SignalEvent::Pause || PendingReason == SignalEvent::Stop) {
+        if (PendingReason == SignalEvent::Pause && !ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {
+          Thread->ProtectInterruptFaultPage(true);
+        }
+        if (HandleSignalPause(Thread, SIGNAL_FOR_PAUSE, &SigInfo, UContext)) {
+          return;
+        }
       }
 
       if (ThreadObject->SignalInfo.DeferredSignalFrames.empty()) {

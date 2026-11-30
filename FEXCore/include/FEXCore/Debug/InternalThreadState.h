@@ -65,6 +65,11 @@ struct NonMovableUniquePtr {
     fextl::default_delete<T> {}(Ptr);
   }
 
+  void reset() noexcept {
+    fextl::default_delete<T> {}(Ptr);
+    Ptr = nullptr;
+  }
+
   T* operator->() const noexcept {
     return Ptr;
   }

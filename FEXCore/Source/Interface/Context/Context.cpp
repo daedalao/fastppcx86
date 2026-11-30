@@ -60,6 +60,9 @@ FEXCore::CPUID::FunctionResults FEXCore::Context::ContextImpl::RunCPUIDFunctionN
 }
 
 bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const {
+  if (!Thread->CPUBackend.get()) [[unlikely]] {
+    return false;
+  }
   return Thread->CPUBackend->IsAddressInCodeBuffer(Address);
 }
 
@@ -78,6 +81,9 @@ uint64_t FEXCore::Context::ContextImpl::GetJITCodeBufferGeneration() const {
 }
 
 bool FEXCore::Context::ContextImpl::GuestRangeOverlapsCompiledCode(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+  if (!Thread->LookupCache.get()) [[unlikely]] {
+    return false;
+  }
   return Thread->LookupCache->RangeOverlapsCompiledCode(Start, Length);
 }
 

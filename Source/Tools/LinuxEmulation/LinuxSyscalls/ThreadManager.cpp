@@ -546,6 +546,7 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   // presents as libstdc++'s execute_native_thread_routine faulting on
   // `[rax+0x10]` (vtable slot 2 of a recycled _State chunk).
   Thread->ThreadInfo.IsZombie.store(true, std::memory_order_release);
+  CTX->ReleaseDeadThreadResources(Thread->Thread);
 
   // Original deallocation (DO NOT re-enable until the signal-delivery
   // race is fixed via refcount or epoch-based reclaim):
@@ -697,6 +698,26 @@ void ThreadManager::LockBeforeFork() {
   Stat.LockBeforeFork();
 }
 
+void ThreadManager::YieldProcessExit(FEX::HLE::ThreadStateObject* Thread, int Status) {
+  int64_t Expected = NoGroupExitStatus;
+  GroupExitStatus.compare_exchange_strong(Expected, Status, std::memory_order_acq_rel);
+  StopThread(Thread);
+  for (;;) {
+    ::pause();
+  }
+}
+
+void ThreadManager::AwaitProcessExit() {
+  {
+    std::lock_guard lk(IdleWaitMutex);
+    --IdleWaitRefCount;
+  }
+  IdleWaitCV.notify_all();
+  for (;;) {
+    ::pause();
+  }
+}
+
 void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
   Stat.UnlockAfterFork(LiveThread, Child);
   if (!Child) {
@@ -743,6 +764,8 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   // We now only have one thread.
   IdleWaitRefCount = 1;
   ThreadCreationMutex.StealAndDropActiveLocks();
+  ProcessExitClaimed.store(false, std::memory_order_relaxed);
+  GroupExitStatus.store(NoGroupExitStatus, std::memory_order_relaxed);
 }
 
 void ThreadManager::WaitForIdle() {

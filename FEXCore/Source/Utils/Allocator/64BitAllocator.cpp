@@ -513,7 +513,7 @@ int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
         // This woul be a bug in the frontend application
         // So be careful with mlock/munlock
         ::madvise(addr, length, MADV_DONTNEED);
-        ::mmap(addr, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        ::mmap(addr, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
       }
 
       (*it)->FreeSpace += FreedPages * FEXCore::HostPage::Size();

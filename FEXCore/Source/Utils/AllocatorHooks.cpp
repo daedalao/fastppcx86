@@ -152,6 +152,10 @@ void InitializeThread() {
   rpmalloc_thread_initialize();
 }
 
+void FinalizeThread() {
+  rpmalloc_thread_finalize();
+}
+
 #ifndef _WIN32
 [[nodiscard]]
 constexpr uint64_t AlignUp(uint64_t value, uint64_t size) {
@@ -165,12 +169,31 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
     alignment = 0;
   }
 
-  size_t map_size = AlignUp(size + alignment, global_config.page_size);
-  auto ptr = fex_mmap_hook(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  const size_t aligned_size = AlignUp(size, global_config.page_size);
+  const size_t map_size = AlignUp(aligned_size + alignment, global_config.page_size);
+  auto ptr = fex_mmap_hook(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
 
   if (ptr == MAP_FAILED) {
-    ptr = nullptr;
-  } else {
+    fprintf(stderr, "Failed to map VMA region.");
+    return nullptr;
+  }
+
+  size_t final_size = map_size;
+  if (alignment) {
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t aligned = (raw + alignment - 1) & ~(alignment - 1);
+    if (aligned > raw) {
+      fex_munmap_hook(reinterpret_cast<void*>(raw), aligned - raw);
+    }
+    const uintptr_t end = aligned + aligned_size;
+    const uintptr_t raw_end = raw + map_size;
+    if (raw_end > end) {
+      fex_munmap_hook(reinterpret_cast<void*>(end), raw_end - end);
+    }
+    ptr = reinterpret_cast<void*>(aligned);
+    final_size = aligned_size;
+  }
+
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
 #endif
@@ -178,31 +201,12 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
 #ifndef PR_SET_VMA_ANON_NAME
 #define PR_SET_VMA_ANON_NAME 0
 #endif
-    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ptr, map_size, global_config.page_name);
+  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ptr, final_size, global_config.page_name);
 
-    // THP on rpmalloc's spans is a knob (FEX_THP=rpmalloc, OFF by default):
-    // every span is a 256 MiB reservation mapped with 256 MiB alignment, so a
-    // hint would take, but the spans are per-thread-heap and sparsely
-    // committed (64K / 4M / 64M page classes, decommitted with DONTNEED), so a
-    // huge page under a barely-used span is 16 MiB of RSS per heap per class.
-    // Off keeps the historical MADV_NOHUGEPAGE.
-    FEXCore::Allocator::THP::HintOrRefuse(ptr, map_size, FEXCore::Allocator::THP::RPMalloc);
-  }
+  FEXCore::Allocator::THP::HintOrRefuse(ptr, final_size, FEXCore::Allocator::THP::RPMalloc);
 
-  if (ptr == nullptr) {
-    fprintf(stderr, "Failed to map VMA region.");
-    return nullptr;
-  }
-
-  if (alignment) {
-    size_t padding = ((uintptr_t)ptr & (uintptr_t)(alignment - 1));
-    if (padding) {
-      padding = alignment - padding;
-    }
-    ptr = pointer_offset(ptr, padding);
-    *offset = padding;
-  }
-  *mapped_size = map_size;
+  *offset = 0;
+  *mapped_size = final_size;
   return ptr;
 }
 
@@ -221,7 +225,7 @@ static void FEX_rp_memory_decommit(void* address, size_t size) {
 }
 
 static void FEX_rp_memory_unmap(void* address, size_t offset, size_t mapped_size) {
-  address = pointer_offset(address, -(int32_t)offset);
+  address = pointer_offset(address, -static_cast<ptrdiff_t>(offset));
   int Result = fex_munmap_hook(address, mapped_size);
   if (Result == -1) {
     fprintf(stderr, "Failed to unmap VMA region.");
@@ -256,6 +260,7 @@ void InitializeAllocator(size_t PageSize) {
 
 #else
 void InitializeThread() {}
+void FinalizeThread() {}
 
 void* malloc(size_t size) {
   return ::malloc(size);

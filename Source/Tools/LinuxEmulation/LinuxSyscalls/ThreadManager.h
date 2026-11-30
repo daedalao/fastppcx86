@@ -28,6 +28,7 @@ $end_info$
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <unistd.h>
@@ -203,6 +204,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   std::optional<GdbInfoStruct> GdbInfo;
 
   int StatusCode {};
+  std::atomic_bool ExitingProcess {false};
 
   struct CallRetStackInfo {
     uint64_t AllocationBase;
@@ -298,6 +300,17 @@ public:
   void Run();
   void Step();
   void Stop(bool IgnoreCurrentThread = false);
+
+  bool ClaimProcessExit() {
+    bool Expected = false;
+    return ProcessExitClaimed.compare_exchange_strong(Expected, true, std::memory_order_acq_rel);
+  }
+  [[noreturn]] void YieldProcessExit(FEX::HLE::ThreadStateObject* Thread, int Status);
+  [[noreturn]] void AwaitProcessExit();
+  int GroupExitStatusOr(int Fallback) const {
+    const int64_t Status = GroupExitStatus.load(std::memory_order_acquire);
+    return Status == NoGroupExitStatus ? Fallback : static_cast<int>(Status);
+  }
 
   void WaitForIdle();
   void WaitForIdleWithTimeout();
@@ -560,6 +573,10 @@ private:
   std::mutex IdleWaitMutex;
   std::condition_variable IdleWaitCV;
   std::atomic<uint32_t> IdleWaitRefCount {};
+
+  static constexpr int64_t NoGroupExitStatus = std::numeric_limits<int64_t>::min();
+  std::atomic_bool ProcessExitClaimed {false};
+  std::atomic<int64_t> GroupExitStatus {NoGroupExitStatus};
 
   void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
   void NotifyPause();

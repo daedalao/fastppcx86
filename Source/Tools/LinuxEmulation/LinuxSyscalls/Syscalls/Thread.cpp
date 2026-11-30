@@ -155,6 +155,7 @@ static void* ThreadHandler(void* Data) {
 
   FEX::HLE::_SyscallHandler->UninstallTLSState(Thread);
   FEX::HLE::_SyscallHandler->TM.DestroyThread(Thread);
+  FEXCore::Allocator::FinalizeThread();
   return nullptr;
 }
 
@@ -832,6 +833,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       FEX::LinuxEmulation::Threads::LongjumpDeallocateAndExit(ThreadObject, status);
     } else {
       FEX::HLE::_SyscallHandler->TM.DestroyThread(ThreadObject, true);
+      FEXCore::Allocator::FinalizeThread();
       FEX::LinuxEmulation::Threads::DeallocateStackObjectAndExit(nullptr, status);
     }
     // This will never be reached
@@ -942,6 +944,13 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
     FEX::HLE::VForkChildSync();
+    {
+      auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+      if (!FEX::HLE::_SyscallHandler->TM.ClaimProcessExit()) {
+        FEX::HLE::_SyscallHandler->TM.YieldProcessExit(ThreadObject, status);
+      }
+      ThreadObject->ExitingProcess.store(true, std::memory_order_release);
+    }
     if ((status & 0xff) != 0 && FEX::HLE::GuestErrorExitHook) {
       FEX::HLE::GuestErrorExitHook();
     }

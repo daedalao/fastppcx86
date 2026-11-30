@@ -372,6 +372,7 @@ namespace PThreads {
     if (LongJumpExit) {
       // We have ownership of the thread object. Make sure to clean it up to prevent memory leaks.
       FEX::HLE::_SyscallHandler->TM.DestroyThread(ThreadObject, true);
+      FEXCore::Allocator::FinalizeThread();
       if (Status == 0) {
         // If status is zero then we can safely deallocate this thread's pivot stack (Which is no longer used).
         STracker->DeallocateStackObjectImmediately(StackBase);

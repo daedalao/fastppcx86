@@ -124,12 +124,15 @@ FEX_DEFAULT_VISIBILITY void* GetInternalPlacementHint(size_t Size);
 // All commit parameters are ignored here, they are unnecessary as Linux supports overcommit
 
 inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+  (void)Commit;
   return FEXCore::Allocator::mmap(GetInternalPlacementHint(Size), Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0),
-                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 }
 
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
-  return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  (void)Commit;
+  return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0),
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 }
 
 inline void VirtualFree(void* Ptr, size_t Size) {
@@ -174,6 +177,7 @@ void* aligned_alloc(size_t a, size_t s);
 void aligned_free(void* ptr);
 
 FEX_DEFAULT_VISIBILITY extern void InitializeThread();
+FEX_DEFAULT_VISIBILITY extern void FinalizeThread();
 
 #ifndef _WIN32
 void SetupAllocatorHooks(void* (*)(void* addr, size_t length, int prot, int flags, int fd, off_t offset), int (*)(void* addr, size_t length));

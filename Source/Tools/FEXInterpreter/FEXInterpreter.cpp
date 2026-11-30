@@ -925,6 +925,10 @@ int main(int argc, char** argv, char** const envp) {
 
   CTX->ExecuteThread(ParentThread->Thread);
 
+  if (!SyscallHandler->TM.ClaimProcessExit()) {
+    SyscallHandler->TM.AwaitProcessExit();
+  }
+
   DebugServer.reset();
   // The JIT thread (current thread) has already exited — sending SIGRTMIN to
   // ourselves with a stale ReturningStackLocation would corrupt r1 and crash.
@@ -937,7 +941,7 @@ int main(int argc, char** argv, char** const envp) {
   // mmap would otherwise throw away everything compiled since.
   SyscallHandler->SaveCodeCaches(ParentThread->Thread, true);
 
-  auto ProgramStatus = ParentThread->StatusCode;
+  auto ProgramStatus = SyscallHandler->TM.GroupExitStatusOr(ParentThread->StatusCode);
   if (ProgramStatus & 0xff) {
     FEX::Logging::FlushHeldErrorsToStderr();
   }
