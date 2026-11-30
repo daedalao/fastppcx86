@@ -663,10 +663,18 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
       break;
     }
     case OP_BIND: {
+      if (auto Layered = FEX::HLE::_SyscallHandler->FM.OverlaySocket(true, Arguments[0], reinterpret_cast<const void*>(Arguments[1]), Arguments[2])) {
+        Result = *Layered;
+        break;
+      }
       Result = ::bind(Arguments[0], reinterpret_cast<const struct sockaddr*>(Arguments[1]), Arguments[2]);
       break;
     }
     case OP_CONNECT: {
+      if (auto Layered = FEX::HLE::_SyscallHandler->FM.OverlaySocket(false, Arguments[0], reinterpret_cast<const void*>(Arguments[1]), Arguments[2])) {
+        Result = *Layered;
+        break;
+      }
       Result = ::connect(Arguments[0], reinterpret_cast<const struct sockaddr*>(Arguments[1]), Arguments[2]);
       break;
     }

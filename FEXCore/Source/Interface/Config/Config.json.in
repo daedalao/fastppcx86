@@ -195,6 +195,31 @@
           "\teg: $HOME/.local/share/fex-emu/RootFS/<RootFS name>/"
         ]
       },
+      "RootFSOverlay": {
+        "Type": "str",
+        "Default": "",
+        "Desc": [
+          "Per-user writable layer over a directory RootFS",
+          "Guest writes under /usr, /etc, /opt and the pacman state directories land here;",
+          "the RootFS itself is never written.",
+          "Empty (the default): '<RootFS>-overlay' next to the RootFS, when that directory exists.",
+          "0, off or none: no overlay.",
+          "Anything else: an absolute path to an existing directory."
+        ]
+      },
+      "RootFSOverlaySeal": {
+        "Type": "str",
+        "Default": "auto",
+        "Desc": [
+          "Whether host files show through /usr, /etc and /opt when a RootFSOverlay is active.",
+          "Unsealed, a name that neither the RootFS nor the overlay has is the host's, so host",
+          "tools stay reachable. Sealed, those prefixes hold only the RootFS and the overlay.",
+          "auto (the default): the guest's package manager (pacman) is sealed, so a package",
+          "that ships a file the host also has is not a file conflict; every other program is not.",
+          "on or 1: every program is sealed.",
+          "off or 0: no program is sealed."
+        ]
+      },
       "ThunkHostLibs": {
         "Type": "str",
         "Default": "@CMAKE_INSTALL_FULL_LIBDIR@/fex-emu/HostThunks",
@@ -780,7 +805,7 @@
       },
       "HWTSO": {
         "Type": "bool",
-        "Default": "false",
+        "Default": "true",
         "Desc": [
           "ppc64le: hardware TSO via PROT_SAO (Strong Access Ordering) pages",
           "instead of per-access barrier emulation. When enabled and the",

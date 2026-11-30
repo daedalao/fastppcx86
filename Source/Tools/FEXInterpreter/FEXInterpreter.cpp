@@ -14,6 +14,7 @@ $end_info$
 #include "Common/FDUtils.h"
 #include "Common/HostFeatures.h"
 #include "Common/Linux/SBRKAllocations.h"
+#include "Common/RootFSCheck.h"
 #include "PortabilityInfo.h"
 #include "ELFCodeLoader.h"
 #include "VDSO_Emulation.h"
@@ -343,8 +344,14 @@ void Shutdown(fextl::vector<FEXCore::Allocator::MemoryRegion>&& MemoryRegions) {
 bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
   int FD {-1};
 
+  if (auto Layered = FEX::HLE::RootFSOverlay::LoaderPath(RootFS, *Filename); !Layered.empty()) {
+    FD = open(Layered.c_str(), O_RDONLY | O_CLOEXEC);
+  }
+
   // Attempt to open the filename from the rootfs first.
-  FD = open(fextl::fmt::format("{}{}", RootFS, *Filename).c_str(), O_RDONLY | O_CLOEXEC);
+  if (FD == -1) {
+    FD = open(fextl::fmt::format("{}{}", RootFS, *Filename).c_str(), O_RDONLY | O_CLOEXEC);
+  }
   if (FD == -1) {
     // Failing that, attempt to open the filename directly.
     FD = open(Filename->c_str(), O_RDONLY | O_CLOEXEC);
@@ -670,6 +677,30 @@ int main(int argc, char** argv, char** const envp) {
   FEX_CONFIG_OPT(Environment, ENV);
   FEX_CONFIG_OPT(HostEnvironment, HOSTENV);
 
+  if (!LDPath().empty()) {
+    if (!FHU::Filesystem::IsAbsolute(LDPath())) {
+      if (PortableInfo.IsPortable) {
+        fextl::fmt::print(stderr,
+                          "FEX: FEX_PORTABLE=1 is incompatible with named rootfs '{}': "
+                          "portable mode redirects the data directory, so a named rootfs cannot be resolved. "
+                          "Pass an absolute path via FEX_ROOTFS=<path> instead.\n",
+                          LDPath());
+      } else {
+        fextl::fmt::print(stderr, "FEX: named rootfs '{}' could not be found.\n", LDPath());
+        fextl::fmt::print(stderr, "FEX: build one with 'FEXRootFSFetcher build', or list what exists with 'FEXRootFSFetcher list'.\n");
+      }
+      FEX::Logging::FlushHeldErrorsToStderr();
+      return -ENOEXEC;
+    }
+    const auto RootFSVerdict = FEX::RootFSCheck::Check(LDPath());
+    if (FEX::RootFSCheck::IsFatal(RootFSVerdict.Verdict)) {
+      fextl::fmt::print(stderr, "FEX: unusable RootFS: {}.\n", RootFSVerdict.Reason);
+      fextl::fmt::print(stderr, "FEX: build an x86-64/i386 rootfs with 'FEXRootFSFetcher build'.\n");
+      FEX::Logging::FlushHeldErrorsToStderr();
+      return -ENOEXEC;
+    }
+  }
+
   FEX::Logging::Init();
 
   if (StartupSleep() && (StartupSleepProcName().empty() || Program.ProgramName == StartupSleepProcName())) {
@@ -680,7 +711,18 @@ int main(int argc, char** argv, char** const envp) {
   FEXCore::Telemetry::Initialize();
 
   bool ProgramInRootFS = false;
-  if (!LDPath().empty() && Program.ProgramPath.starts_with(LDPath())) {
+  bool InOverlay = false;
+  if (!LDPath().empty()) {
+    const auto OverlayPath = FEX::HLE::RootFSOverlay::ConfiguredPath(LDPath());
+    if (!OverlayPath.empty() && Program.ProgramPath.size() > OverlayPath.size() && Program.ProgramPath.starts_with(OverlayPath) &&
+        Program.ProgramPath[OverlayPath.size()] == '/') {
+      Program.ProgramPath.erase(0, OverlayPath.size());
+      InOverlay = true;
+      ProgramInRootFS = true;
+    }
+  }
+
+  if (!InOverlay && !LDPath().empty() && Program.ProgramPath.starts_with(LDPath())) {
     // From this point on, ProgramPath needs to not have the LDPath prefixed on to it.
     auto RootFSLength = LDPath().size();
     if (Program.ProgramPath.at(RootFSLength) != '/') {

@@ -92,8 +92,14 @@ fextl::string GetTempFolder() {
 
   for (auto& Var : Vars) {
     auto Path = getenv(Var);
-    if (Path) {
-      // If one of the env variable-driven paths works then use that.
+    if (!Path || Path[0] == '\0') {
+      continue;
+    }
+    // Require a directory this process can actually search, read and write:
+    // under sudo, a chroot, or makepkg/fakeroot, an inherited XDG_RUNTIME_DIR
+    // (such as /run/user/0, mode 0700) is set but inaccessible.
+    struct stat Stat;
+    if (::stat(Path, &Stat) == 0 && S_ISDIR(Stat.st_mode) && ::access(Path, R_OK | W_OK | X_OK) == 0) {
       return Path;
     }
   }

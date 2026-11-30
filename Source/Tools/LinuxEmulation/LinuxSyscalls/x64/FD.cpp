@@ -123,6 +123,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X64(getdents64, [](FEXCore::Core::CpuStateFrame* Frame, int fd, void* dirp, uint32_t count) -> uint64_t {
+    if (auto Merged = FEX::HLE::_SyscallHandler->FM.OverlayGetdents64(fd, dirp, count)) {
+      uint64_t Result = *Merged;
+      SYSCALL_ERRNO();
+    }
     uint64_t Result = ::syscall(SYSCALL_DEF(getdents64), static_cast<uint64_t>(fd), dirp, static_cast<uint64_t>(count));
     if (Result != -1) {
       // Check for and hide the RootFS FD

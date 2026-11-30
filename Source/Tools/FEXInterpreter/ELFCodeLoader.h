@@ -411,6 +411,10 @@ public:
       return File;
     }
 
+    if (auto Layered = FEX::HLE::RootFSOverlay::LoaderPath(RootFS, File); !Layered.empty()) {
+      return Layered;
+    }
+
     fextl::string RootFSLink = RootFS + File;
 
     char Filename[PATH_MAX];

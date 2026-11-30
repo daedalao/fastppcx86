@@ -10,6 +10,7 @@ $end_info$
 #include "Common/CPUInfo.h"
 #include "Common/FDUtils.h"
 #include "Common/JSONPool.h"
+#include "Common/RootFSCheck.h"
 
 #include "FEXCore/Config/Config.h"
 #include <sys/syscall.h>
@@ -52,8 +53,39 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
   return FHU::Filesystem::ExistsAt(RootFSFD, Filepath + 1);
 }
 
+static std::optional<fextl::string> ResolveInterpreterPrefix() {
+  char SelfBuf[PATH_MAX];
+  const ssize_t Len = ::readlink("/proc/self/exe", SelfBuf, sizeof(SelfBuf));
+  if (Len <= 0) {
+    return std::nullopt;
+  }
+  std::string_view SelfView {SelfBuf, static_cast<size_t>(Len)};
+  const auto BinSlash = SelfView.find_last_of('/');
+  if (BinSlash == std::string_view::npos || BinSlash == 0) {
+    return std::nullopt;
+  }
+  const auto PrefixSlash = SelfView.substr(0, BinSlash).find_last_of('/');
+  if (PrefixSlash == std::string_view::npos) {
+    return std::nullopt;
+  }
+  return fextl::string {SelfView.substr(0, PrefixSlash)};
+}
+
 void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global) {
   auto ThunkDBPath = FEXCore::Config::GetConfigDirectory(Global) + "ThunksDB.json";
+  if (Global && !FHU::Filesystem::Exists(ThunkDBPath)) {
+    if (auto Prefix = ResolveInterpreterPrefix()) {
+      for (auto Candidate : {
+             fextl::fmt::format("{}/Data/ThunksDB.json", *Prefix),
+             fextl::fmt::format("{}/../Data/ThunksDB.json", *Prefix),
+           }) {
+        if (FHU::Filesystem::Exists(Candidate)) {
+          ThunkDBPath = std::move(Candidate);
+          break;
+        }
+      }
+    }
+  }
   fextl::vector<char> FileData;
   if (FEXCore::FileLoading::LoadFile(FileData, ThunkDBPath)) {
 
@@ -287,10 +319,19 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
 
   if (!LDPath().empty()) {
     RootFSFD = FEX::MoveFDOutOfGuestRange(open(LDPath().c_str(), O_DIRECTORY | O_PATH | O_CLOEXEC));
+    const int OpenErrno = errno;
     if (RootFSFD == -1) {
+      const auto Verdict = FEX::RootFSCheck::Check(LDPath());
+      LogMan::Msg::EFmt("FEX: RootFS '{}' could not be opened: {}", LDPath(),
+                        Verdict.Reason.empty() ? fextl::string {std::strerror(OpenErrno)} : Verdict.Reason);
+      LogMan::Msg::EFmt("FEX: guest absolute paths will resolve against the HOST filesystem.");
       RootFSFD = AT_FDCWD;
     } else {
       TrackFEXFD(RootFSFD);
+      Overlay.Init(LDPath(), RootFSFD, AppName);
+      if (Overlay.Active()) {
+        TrackFEXFD(Overlay.UpperDirFD());
+      }
     }
   }
 
@@ -333,6 +374,20 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
   }
   if (!Is64BitMode()) {
     ThunkGuestPath += "_32";
+  }
+  if (!FHU::Filesystem::Exists(ThunkGuestPath)) {
+    if (auto Prefix = ResolveInterpreterPrefix()) {
+      const char* Suffix = Is64BitMode() ? "" : "_32";
+      for (auto Candidate : {
+             fextl::fmt::format("{}/GuestThunks{}", *Prefix, Suffix),
+             fextl::fmt::format("{}/Guest{}", *Prefix, Suffix),
+           }) {
+        if (FHU::Filesystem::Exists(Candidate)) {
+          ThunkGuestPath = std::move(Candidate);
+          break;
+        }
+      }
+    }
   }
   for (const auto& DBObject : ThunkDB) {
     if (!DBObject.second.Enabled) {
@@ -428,6 +483,9 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
 }
 
 FileManager::~FileManager() {
+  if (Overlay.Active()) {
+    RemoveFEXFD(Overlay.UpperDirFD());
+  }
   if (ProcFD != -1) {
     RemoveFEXFD(ProcFD);
     close(ProcFD);
@@ -496,6 +554,15 @@ ssize_t FileManager::StripRootFSPrefix(char* pathname, ssize_t len, bool leaky) 
     return len;
   }
 
+  if (Overlay.Active()) {
+    auto Guest = Overlay.StripUpperPrefix(std::string_view(pathname, len));
+    if (!Guest.empty() && static_cast<ssize_t>(Guest.size()) < len) {
+      ::memcpy(pathname, Guest.data(), Guest.size());
+      pathname[Guest.size()] = '\0';
+      return Guest.size();
+    }
+  }
+
   auto Prefix = GetRootFSPrefixLen(pathname, len, false);
   if (Prefix == 0) {
     return len;
@@ -520,6 +587,13 @@ ssize_t FileManager::StripRootFSPrefix(char* pathname, ssize_t len, bool leaky) 
 }
 
 fextl::string FileManager::GetHostPath(fextl::string& Path, bool AliasedOnly) const {
+  if (!AliasedOnly && Overlay.Active()) {
+    auto Guest = Overlay.StripUpperPrefix(Path);
+    if (!Guest.empty()) {
+      return Guest;
+    }
+  }
+
   auto Prefix = GetRootFSPrefixLen(Path.c_str(), Path.length(), AliasedOnly);
 
   if (Prefix == 0) {
@@ -557,8 +631,11 @@ fextl::string FileManager::GetHostPath(fextl::string& Path, bool AliasedOnly) co
 static bool IsHostOnlyPath(const char* pathname) {
   using namespace std::string_view_literals;
   // Exact match, or a prefix followed by '/', so "/tmpfoo" is not caught.
+  // /proc, /sys and /dev are kernel filesystems: a RootFS ships empty mount-point
+  // directories for them, and opening <rootfs>/proc breaks *at() calls on proc_fd
+  // (Chromium/CEF thread_helpers.cc).
   constexpr std::string_view HostOnlyPrefixes[] = {
-    "/tmp"sv, "/var/tmp"sv, "/dev/shm"sv, "/run"sv, "/home"sv,
+    "/tmp"sv, "/var/tmp"sv, "/dev"sv, "/run"sv, "/home"sv, "/proc"sv, "/sys"sv,
   };
 
   const std::string_view Path {pathname};
@@ -617,6 +694,12 @@ fextl::string FileManager::GetEmulatedPath(const char* pathname, bool FollowSyml
 
   if (IsHostOnlyPath(pathname)) {
     return {};
+  }
+
+  if (Overlay.Active()) {
+    if (auto Layered = Overlay.EmulatedPath(pathname, FollowSymlink)) {
+      return *Layered;
+    }
   }
 
   const auto& RootFSPath = LDPath();
@@ -779,7 +862,7 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
   return EmulatedFDPathResult {RootFSFD, &SubPath[1]};
 }
 
-int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowSymlink) const {
+int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowSymlink, int ExtraFlags) const {
   // Path.FD == -1 means GetEmulatedFDPath returned NoEntry; nothing to do.
   if (Path.FD == -1) {
     errno = ENOENT;
@@ -789,7 +872,7 @@ int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowS
   // Path.FD == AT_FDCWD means a thunk overlay; just open it from the host
   // namespace (the overlay path is a real host file we control).
   if (Path.FD == AT_FDCWD) {
-    int OpenFlags = O_PATH | O_CLOEXEC;
+    int OpenFlags = O_PATH | O_CLOEXEC | ExtraFlags;
     if (!FollowSymlink) {
       OpenFlags |= O_NOFOLLOW;
     }
@@ -801,7 +884,7 @@ int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowS
   // encounters) scoped to the rootfs FD. RESOLVE_IN_ROOT does exactly
   // that, including reinterpreting absolute symlinks as if dirfd were /.
   FEX::HLE::open_how how = {
-    .flags = static_cast<uint64_t>(O_PATH | O_CLOEXEC | (FollowSymlink ? 0 : O_NOFOLLOW)),
+    .flags = static_cast<uint64_t>(O_PATH | O_CLOEXEC | ExtraFlags | (FollowSymlink ? 0 : O_NOFOLLOW)),
     .mode = 0,
     .resolve = RESOLVE_IN_ROOT,
   };
@@ -835,7 +918,7 @@ int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowS
   // host lookup is precisely the containment breach this function exists to
   // prevent.
   if (SavedErrno == EXDEV || SavedErrno == ENOSYS) {
-    int OpenFlags = O_PATH | O_CLOEXEC | (FollowSymlink ? 0 : O_NOFOLLOW);
+    int OpenFlags = O_PATH | O_CLOEXEC | ExtraFlags | (FollowSymlink ? 0 : O_NOFOLLOW);
     int Fallback = ::syscall(SYSCALL_DEF(openat), Path.FD, Path.Path, OpenFlags);
     if (Fallback == -1 && errno == ENOSYS) {
       // Shouldn't happen (openat predates every kernel we support), but don't
@@ -847,6 +930,123 @@ int FileManager::OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowS
 
   errno = SavedErrno;
   return -1;
+}
+
+bool FileManager::UseOverlay(int DirFD, const char* Path) const {
+  if (!Overlay.Active() || !Path) {
+    return false;
+  }
+  if (ThunkOverlays.empty() && ThunkOverlayBasenames.empty()) {
+    return true;
+  }
+  FDPathTmpData TmpFilename;
+  return GetEmulatedFDPath(DirFD, Path, false, TmpFilename).FD != AT_FDCWD;
+}
+
+#define TRY_OVERLAY(DirFD, Path, Call)         \
+  do {                                         \
+    if (UseOverlay((DirFD), (Path))) {         \
+      if (auto OverlayResult = Overlay.Call) { \
+        return *OverlayResult;                 \
+      }                                        \
+    }                                          \
+  } while (0)
+
+static bool NamesDescriptor(const char* pathname, uint64_t flags) {
+  return (flags & AT_EMPTY_PATH) && pathname && pathname[0] == 0;
+}
+
+#define TRY_OVERLAY_DESCRIPTOR(FD, Op, ...)                                                                     \
+  do {                                                                                                          \
+    if (auto OverlayResult = Overlay.DescriptorChange((FD), RootFSOverlay::DescriptorOp::Op, {__VA_ARGS__})) { \
+      return *OverlayResult;                                                                                    \
+    }                                                                                                           \
+  } while (0)
+
+static bool IsPathOnly(int fd) {
+  const int Flags = ::fcntl(fd, F_GETFL);
+  return Flags != -1 && (Flags & O_PATH);
+}
+
+uint64_t FileManager::Fchmod(int fd, mode_t mode) {
+  if (!IsPathOnly(fd)) {
+    TRY_OVERLAY_DESCRIPTOR(fd, Chmod, .Mode = mode);
+  }
+  return ::fchmod(fd, mode);
+}
+
+uint64_t FileManager::Fchown(int fd, uid_t owner, gid_t group) {
+  if (!IsPathOnly(fd)) {
+    TRY_OVERLAY_DESCRIPTOR(fd, Chown, .Owner = owner, .Group = group);
+  }
+  return ::fchown(fd, owner, group);
+}
+
+uint64_t FileManager::Fsetxattr(int fd, const char* name, const void* value, size_t size, int flags) {
+  if (!IsPathOnly(fd)) {
+    TRY_OVERLAY_DESCRIPTOR(fd, SetXattr, .Name = name, .Value = value, .Size = size, .SetFlags = flags);
+  }
+  return ::fsetxattr(fd, name, value, size, flags);
+}
+
+uint64_t FileManager::Fremovexattr(int fd, const char* name) {
+  if (!IsPathOnly(fd)) {
+    TRY_OVERLAY_DESCRIPTOR(fd, RemoveXattr, .Name = name);
+  }
+  return ::fremovexattr(fd, name);
+}
+
+bool FileManager::IsOverlayHidden(const char* pathname) const {
+  return pathname && pathname[0] == '/' && UseOverlay(AT_FDCWD, pathname) && Overlay.IsHidden(pathname);
+}
+
+std::optional<uint64_t> FileManager::OverlayGetdents64(int fd, void* dirp, uint32_t count) {
+  if (!Overlay.Active()) {
+    return std::nullopt;
+  }
+  return Overlay.Getdents64(fd, dirp, count);
+}
+
+std::optional<uint64_t> FileManager::Getcwd(char* buf, size_t size) {
+  if (Overlay.Active()) {
+    if (auto Guest = Overlay.Getcwd(buf, size)) {
+      return Guest;
+    }
+  }
+
+  char Host[PATH_MAX];
+  long Len = ::syscall(SYSCALL_DEF(getcwd), Host, sizeof(Host));
+  if (Len <= 1) {
+    return std::nullopt;
+  }
+  const size_t PathLen = Len - 1;
+  const size_t Prefix = GetRootFSPrefixLen(Host, PathLen, false);
+  if (Prefix == 0) {
+    return std::nullopt;
+  }
+  std::string_view Guest = Prefix == PathLen ? std::string_view {"/"} : std::string_view {Host + Prefix, PathLen - Prefix};
+  if (Guest.size() + 1 > size) {
+    errno = ERANGE;
+    return -1;
+  }
+  fextl::string Out {Guest};
+  if (FaultSafeUserMemAccess::CopyToUser(buf, Out.c_str(), Out.size() + 1) != 0) {
+    errno = EFAULT;
+    return -1;
+  }
+  return Out.size() + 1;
+}
+
+std::optional<uint64_t> FileManager::OverlaySocket(bool Bind, int fd, const void* addr, uint32_t addrlen) {
+  if (!Overlay.Active()) {
+    return std::nullopt;
+  }
+  return Overlay.SocketPath(Bind, fd, addr, addrlen);
+}
+
+uint64_t FileManager::Mknodat(int dirfd, const char* pathname, mode_t mode, dev_t dev) {
+  TRY_OVERLAY(dirfd, pathname, Mknodat(dirfd, pathname, mode, dev));
+  return ::syscall(SYSCALL_DEF(mknodat), dirfd, pathname, mode, dev);
 }
 
 ///< Returns true if the pathname is self and symlink flags are set NOFOLLOW.
@@ -964,6 +1164,7 @@ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
 uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Openat(AT_FDCWD, SelfPath, flags, mode));
   int fd = -1;
   bool OverlayAttempted = false;
 
@@ -1107,6 +1308,7 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
 uint64_t FileManager::Stat(const char* pathname, void* buf) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Fstatat(AT_FDCWD, SelfPath, reinterpret_cast<struct stat*>(buf), 0));
 
   // Stat follows symlinks
   FDPathTmpData TmpFilename;
@@ -1135,6 +1337,7 @@ uint64_t FileManager::Stat(const char* pathname, void* buf) {
 uint64_t FileManager::Lstat(const char* pathname, void* buf) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Fstatat(AT_FDCWD, SelfPath, reinterpret_cast<struct stat*>(buf), AT_SYMLINK_NOFOLLOW));
 
   // lstat does not follow symlinks
   FDPathTmpData TmpFilename;
@@ -1160,6 +1363,7 @@ uint64_t FileManager::Lstat(const char* pathname, void* buf) {
 uint64_t FileManager::Access(const char* pathname, [[maybe_unused]] int mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Faccessat(AT_FDCWD, SelfPath, mode, 0));
 
   // Access follows symlinks
   FDPathTmpData TmpFilename;
@@ -1190,6 +1394,7 @@ uint64_t FileManager::Access(const char* pathname, [[maybe_unused]] int mode) {
 uint64_t FileManager::FAccessat(int dirfd, const char* pathname, int mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Faccessat(dirfd, SelfPath, mode, 0));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, true, TmpFilename);
@@ -1216,6 +1421,7 @@ uint64_t FileManager::FAccessat(int dirfd, const char* pathname, int mode) {
 uint64_t FileManager::FAccessat2(int dirfd, const char* pathname, int mode, int flags) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Faccessat(dirfd, SelfPath, mode, flags));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -1254,41 +1460,33 @@ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
     return Len;
   }
 
+  TRY_OVERLAY(AT_FDCWD, pathname, Readlinkat(AT_FDCWD, pathname, buf, bufsiz));
+
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(AT_FDCWD, pathname, false, TmpFilename);
   uint64_t Result = -1;
-  int RootScopedFD = OpenPathInRootFS(Path, false);
+  int RootScopedFD = OpenPathInRootFS(Path, false, O_DIRECTORY);
+  if (RootScopedFD != -1) {
+    ::close(RootScopedFD);
+    errno = EINVAL;
+    return -1;
+  }
+  if (errno == ENOTDIR) {
+    RootScopedFD = OpenPathInRootFS(Path, false);
+  }
   if (RootScopedFD != -1) {
     Result = ::readlinkat(RootScopedFD, "", buf, bufsiz);
     int SavedErrno = errno;
     ::close(RootScopedFD);
 
     if (Result == static_cast<uint64_t>(-1)) {
-      // The fd resolved, so the file does exist in the RootFS and this is a
-      // semantic result about it. Propagate it as-is; retrying against the
-      // host path would answer out of host permissions instead (a guest
-      // /root/... lookup came back EACCES from the host's mode-700 /root).
-      //
-      // One translation is needed: readlinkat(2) with an empty pathname
-      // reports "not a symlink" as ENOENT rather than the EINVAL that
-      // readlink(2) gives for a named non-symlink (fs/stat.c do_readlinkat:
-      // `error = empty ? -ENOENT : -EINVAL`). Both mean the same thing here,
-      // and the guest must see EINVAL because realpath(3) reads EINVAL as
-      // "this component is not a symlink, keep walking" while any other
-      // errno is a hard failure.
       errno = (SavedErrno == ENOENT) ? EINVAL : SavedErrno;
       return -1;
     }
   } else if (errno != ENOENT) {
-    // OpenPathInRootFS itself failed with a non-ENOENT semantic result
-    // (e.g. EACCES when parent perms forbid search). Propagate.
     return -1;
   }
 
-  // Still -1 only when the RootFS lookup found nothing (or there was no RootFS
-  // translation at all, which OpenPathInRootFS also reports as ENOENT). Fall
-  // back to the host path so genuinely host-resident paths the guest can
-  // legitimately reach still work.
   if (Result == static_cast<uint64_t>(-1)) {
     Result = ::readlink(pathname, buf, bufsiz);
   }
@@ -1300,6 +1498,7 @@ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
 uint64_t FileManager::Chmod(const char* pathname, mode_t mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Fchmodat(AT_FDCWD, SelfPath, mode, 0));
 
   // chmod() follows symlinks per POSIX; pre-resolve scoped to rootfs.
   FDPathTmpData TmpFilename;
@@ -1374,11 +1573,21 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
     return Len;
   }
 
+  TRY_OVERLAY(dirfd, pathname, Readlinkat(dirfd, pathname, buf, bufsiz));
+
   FDPathTmpData TmpFilename;
   auto NewPath = GetEmulatedFDPath(dirfd, pathname, false, TmpFilename);
   uint64_t Result = -1;
 
-  int RootScopedFD = OpenPathInRootFS(NewPath, false);
+  int RootScopedFD = OpenPathInRootFS(NewPath, false, O_DIRECTORY);
+  if (RootScopedFD != -1) {
+    ::close(RootScopedFD);
+    errno = EINVAL;
+    return -1;
+  }
+  if (errno == ENOTDIR) {
+    RootScopedFD = OpenPathInRootFS(NewPath, false);
+  }
   if (RootScopedFD != -1) {
     Result = ::readlinkat(RootScopedFD, "", buf, bufsiz);
     int SavedErrno = errno;
@@ -1411,6 +1620,7 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
 uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, int flags, uint32_t mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfs, SelfPath, Openat(dirfs, SelfPath, flags, mode));
 
   int32_t fd = -1;
   bool OverlayAttempted = false;
@@ -1502,6 +1712,9 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
 uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_how* how, size_t usize) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  if (how->resolve == 0) {
+    TRY_OVERLAY(dirfs, SelfPath, Openat(dirfs, SelfPath, static_cast<int>(how->flags), static_cast<uint32_t>(how->mode)));
+  }
 
   int32_t fd = -1;
   bool OverlayAttempted = false;
@@ -1550,6 +1763,7 @@ uint64_t FileManager::Statx(int dirfd, const char* pathname, int flags, uint32_t
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Statx(dirfd, SelfPath, flags, mask, statxbuf));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -1573,6 +1787,7 @@ uint64_t FileManager::Statx(int dirfd, const char* pathname, int flags, uint32_t
 uint64_t FileManager::Mknod(const char* pathname, mode_t mode, dev_t dev) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Mknodat(AT_FDCWD, SelfPath, mode, dev));
 
   // Node creation belongs to the real filesystem — never create inside the
   // rootfs overlay (see Mkdirat()). Overlay consulted for EEXIST only.
@@ -1604,8 +1819,12 @@ uint64_t FileManager::Mknod(const char* pathname, mode_t mode, dev_t dev) {
 // ---------------------------------------------------------------------------
 
 uint64_t FileManager::Fchmodat(int dirfd, const char* pathname, mode_t mode, int flags) {
+  if (NamesDescriptor(pathname, flags)) {
+    TRY_OVERLAY_DESCRIPTOR(dirfd, Chmod, .Mode = mode);
+  }
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Fchmodat(dirfd, SelfPath, mode, flags));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -1622,8 +1841,12 @@ uint64_t FileManager::Fchmodat(int dirfd, const char* pathname, mode_t mode, int
 }
 
 uint64_t FileManager::Fchmodat2(int dirfd, const char* pathname, mode_t mode, unsigned int flags) {
+  if (NamesDescriptor(pathname, flags)) {
+    TRY_OVERLAY_DESCRIPTOR(dirfd, Chmod, .Mode = mode);
+  }
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Fchmodat(dirfd, SelfPath, mode, static_cast<int>(flags)));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -1639,8 +1862,12 @@ uint64_t FileManager::Fchmodat2(int dirfd, const char* pathname, mode_t mode, un
 }
 
 uint64_t FileManager::Fchownat(int dirfd, const char* pathname, uid_t owner, gid_t group, int flags) {
+  if (NamesDescriptor(pathname, flags)) {
+    TRY_OVERLAY_DESCRIPTOR(dirfd, Chown, .Owner = owner, .Group = group);
+  }
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Fchownat(dirfd, SelfPath, owner, group, flags));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -1659,6 +1886,7 @@ uint64_t FileManager::Fchownat(int dirfd, const char* pathname, uid_t owner, gid
 uint64_t FileManager::Unlinkat(int dirfd, const char* pathname, int flags) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Unlinkat(dirfd, SelfPath, flags));
 
   FDPathTmpData TmpFilename;
   // unlink/rmdir never follow the final symlink — the symlink itself is removed.
@@ -1688,14 +1916,17 @@ uint64_t FileManager::Utimensat(int dirfd, const char* pathname, const struct ti
   // retrying, and eventually timing out. The downloads themselves were fine.
   //
   // A NULL pathname is legal here and means "operate on dirfd itself", which is
-  // how futimens() is implemented. There is nothing to translate in that case,
-  // so pass it straight through.
-  if (!pathname) {
-    return ::syscall(SYSCALL_DEF(utimensat), dirfd, nullptr, times, flags);
+  // how futimens() is implemented.
+  if (!pathname || NamesDescriptor(pathname, flags)) {
+    if (pathname || (dirfd != AT_FDCWD && flags == 0)) {
+      TRY_OVERLAY_DESCRIPTOR(dirfd, Utimens, .Times = times);
+    }
+    return ::syscall(SYSCALL_DEF(utimensat), dirfd, pathname, times, flags);
   }
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Utimensat(dirfd, SelfPath, times, flags));
 
   FDPathTmpData TmpFilename;
   // AT_SYMLINK_NOFOLLOW means stamp the link itself rather than its target.
@@ -1716,6 +1947,7 @@ uint64_t FileManager::Utimensat(int dirfd, const char* pathname, const struct ti
 uint64_t FileManager::Mkdirat(int dirfd, const char* pathname, mode_t mode) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Mkdirat(dirfd, SelfPath, mode));
 
   // Directory creation belongs to the real filesystem — never create inside
   // the rootfs overlay (see Openat()). Repeated guest runs were growing a
@@ -1743,6 +1975,11 @@ uint64_t FileManager::Linkat(int olddirfd, const char* oldpath, int newdirfd, co
   const char* OldSelfPath = OldNewPath ? OldNewPath->data() : nullptr;
   auto NewNewPath = GetSelf(newpath);
   const char* NewSelfPath = NewNewPath ? NewNewPath->data() : nullptr;
+  if (UseOverlay(olddirfd, OldSelfPath) && UseOverlay(newdirfd, NewSelfPath)) {
+    if (auto OverlayResult = Overlay.Linkat(olddirfd, OldSelfPath, newdirfd, NewSelfPath, flags)) {
+      return *OverlayResult;
+    }
+  }
 
   FDPathTmpData OldTmp, NewTmp;
   auto OldPath = GetEmulatedFDPath(olddirfd, OldSelfPath, (flags & AT_SYMLINK_FOLLOW) != 0, OldTmp);
@@ -1837,6 +2074,7 @@ uint64_t FileManager::Symlinkat(const char* target, int newdirfd, const char* li
   // Only `linkpath` (where the symlink lands) gets overlay-translated.
   auto NewLink = GetSelf(linkpath);
   const char* SelfLink = NewLink ? NewLink->data() : nullptr;
+  TRY_OVERLAY(newdirfd, SelfLink, Symlinkat(target, newdirfd, SelfLink));
 
   // Symlink creation belongs to the real filesystem — never create inside
   // the rootfs overlay (see Mkdirat()). Overlay consulted for EEXIST only.
@@ -1864,6 +2102,11 @@ uint64_t FileManager::Renameat2(int olddirfd, const char* oldpath, int newdirfd,
   const char* OldSelfPath = OldNewPath ? OldNewPath->data() : nullptr;
   auto NewNewPath = GetSelf(newpath);
   const char* NewSelfPath = NewNewPath ? NewNewPath->data() : nullptr;
+  if (UseOverlay(olddirfd, OldSelfPath) && UseOverlay(newdirfd, NewSelfPath)) {
+    if (auto OverlayResult = Overlay.Renameat2(olddirfd, OldSelfPath, newdirfd, NewSelfPath, flags)) {
+      return *OverlayResult;
+    }
+  }
 
   FDPathTmpData OldTmp, NewTmp;
   auto OldPath = GetEmulatedFDPath(olddirfd, OldSelfPath, false, OldTmp);
@@ -1975,6 +2218,7 @@ uint64_t FileManager::Chdir(const char* path) {
   // — the "dpkg-deb (subprocess): failed to chdir to directory" symptom.
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Chdir(SelfPath));
 
   // Host first, rootfs only when the host genuinely lacks the directory.
   // The other order broke Steam: almost every absolute chdir target ("/",
@@ -2032,6 +2276,7 @@ uint64_t FileManager::Creat(const char* pathname, mode_t mode) {
 uint64_t FileManager::Truncate(const char* pathname, off_t length) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Truncate(SelfPath, length));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(AT_FDCWD, SelfPath, true, TmpFilename);
@@ -2064,6 +2309,7 @@ uint64_t FileManager::Truncate(const char* pathname, off_t length) {
 
 
 uint64_t FileManager::Statfs(const char* path, void* buf) {
+  TRY_OVERLAY(AT_FDCWD, path, Statfs(path, reinterpret_cast<struct statfs*>(buf)));
   auto Path = GetEmulatedPath(path);
   if (!Path.empty()) {
     uint64_t Result = ::statfs(Path.c_str(), reinterpret_cast<struct statfs*>(buf));
@@ -2087,6 +2333,7 @@ uint64_t FileManager::NewFSStatAt(int dirfd, const char* pathname, struct stat* 
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Fstatat(dirfd, SelfPath, buf, flag));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flag & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2115,6 +2362,7 @@ uint64_t FileManager::NewFSStatAt64(int dirfd, const char* pathname, struct stat
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dirfd, SelfPath, Fstatat(dirfd, SelfPath, reinterpret_cast<struct stat*>(buf), flag));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dirfd, SelfPath, (flag & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2138,6 +2386,7 @@ uint64_t FileManager::NewFSStatAt64(int dirfd, const char* pathname, struct stat
 uint64_t FileManager::Setxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Set, AT_FDCWD, SelfPath, true, {name, const_cast<void*>(value), size, flags}));
 
   auto Path = GetEmulatedPath(SelfPath, true);
   if (!Path.empty()) {
@@ -2153,6 +2402,7 @@ uint64_t FileManager::Setxattr(const char* path, const char* name, const void* v
 uint64_t FileManager::LSetxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Set, AT_FDCWD, SelfPath, false, {name, const_cast<void*>(value), size, flags}));
 
   auto Path = GetEmulatedPath(SelfPath, false);
   if (!Path.empty()) {
@@ -2168,6 +2418,7 @@ uint64_t FileManager::LSetxattr(const char* path, const char* name, const void* 
 uint64_t FileManager::Getxattr(const char* path, const char* name, void* value, size_t size) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Get, AT_FDCWD, SelfPath, true, {name, value, size, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, true);
   if (!Path.empty()) {
@@ -2183,6 +2434,7 @@ uint64_t FileManager::Getxattr(const char* path, const char* name, void* value, 
 uint64_t FileManager::LGetxattr(const char* path, const char* name, void* value, size_t size) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Get, AT_FDCWD, SelfPath, false, {name, value, size, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, false);
   if (!Path.empty()) {
@@ -2198,6 +2450,7 @@ uint64_t FileManager::LGetxattr(const char* path, const char* name, void* value,
 uint64_t FileManager::Listxattr(const char* path, char* list, size_t size) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::List, AT_FDCWD, SelfPath, true, {nullptr, list, size, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, true);
   if (!Path.empty()) {
@@ -2213,6 +2466,7 @@ uint64_t FileManager::Listxattr(const char* path, char* list, size_t size) {
 uint64_t FileManager::LListxattr(const char* path, char* list, size_t size) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::List, AT_FDCWD, SelfPath, false, {nullptr, list, size, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, false);
   if (!Path.empty()) {
@@ -2228,6 +2482,7 @@ uint64_t FileManager::LListxattr(const char* path, char* list, size_t size) {
 uint64_t FileManager::Removexattr(const char* path, const char* name) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Remove, AT_FDCWD, SelfPath, true, {name, nullptr, 0, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, true);
   if (!Path.empty()) {
@@ -2243,6 +2498,7 @@ uint64_t FileManager::Removexattr(const char* path, const char* name) {
 uint64_t FileManager::LRemovexattr(const char* path, const char* name) {
   auto NewPath = GetSelf(path);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(AT_FDCWD, SelfPath, Xattr(RootFSOverlay::XattrOp::Remove, AT_FDCWD, SelfPath, false, {name, nullptr, 0, 0}));
 
   auto Path = GetEmulatedPath(SelfPath, false);
   if (!Path.empty()) {
@@ -2261,8 +2517,25 @@ uint64_t FileManager::SetxattrAt(int dfd, const char* pathname, uint32_t at_flag
     return syscall(SYSCALL_DEF(setxattrat), dfd, pathname, at_flags, name, uargs, usize);
   }
 
+  if (NamesDescriptor(pathname, at_flags) && uargs && usize >= sizeof(xattr_args)) {
+    xattr_args Args {};
+    if (FaultSafeUserMemAccess::CopyFromUser(&Args, uargs, sizeof(Args)) == 0) {
+      TRY_OVERLAY_DESCRIPTOR(dfd, SetXattr, .Name = name, .Value = reinterpret_cast<const void*>(Args.value), .Size = Args.size,
+                             .SetFlags = static_cast<int>(Args.flags));
+    }
+  }
+
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  if (UseOverlay(dfd, SelfPath) && uargs && usize >= sizeof(xattr_args)) {
+    xattr_args Args {};
+    if (FaultSafeUserMemAccess::CopyFromUser(&Args, uargs, sizeof(Args)) == 0) {
+      if (auto OverlayResult = Overlay.Xattr(RootFSOverlay::XattrOp::Set, dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0,
+                                             {name, reinterpret_cast<void*>(Args.value), Args.size, static_cast<int>(Args.flags)})) {
+        return *OverlayResult;
+      }
+    }
+  }
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2283,6 +2556,15 @@ uint64_t FileManager::GetxattrAt(int dfd, const char* pathname, uint32_t at_flag
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  if (UseOverlay(dfd, SelfPath) && uargs && usize >= sizeof(xattr_args)) {
+    xattr_args Args {};
+    if (FaultSafeUserMemAccess::CopyFromUser(&Args, uargs, sizeof(Args)) == 0) {
+      if (auto OverlayResult = Overlay.Xattr(RootFSOverlay::XattrOp::Get, dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0,
+                                             {name, reinterpret_cast<void*>(Args.value), Args.size, 0})) {
+        return *OverlayResult;
+      }
+    }
+  }
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2303,6 +2585,7 @@ uint64_t FileManager::ListxattrAt(int dfd, const char* pathname, uint32_t at_fla
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dfd, SelfPath, Xattr(RootFSOverlay::XattrOp::List, dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, {nullptr, list, size, 0}));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2316,6 +2599,9 @@ uint64_t FileManager::ListxattrAt(int dfd, const char* pathname, uint32_t at_fla
 }
 
 uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_flags, const char* name) {
+  if (NamesDescriptor(pathname, at_flags)) {
+    TRY_OVERLAY_DESCRIPTOR(dfd, RemoveXattr, .Name = name);
+  }
   if (IsSelfNoFollow(pathname, at_flags)) {
     // See Statx
     return syscall(SYSCALL_DEF(removexattrat), dfd, pathname, at_flags, name);
@@ -2323,6 +2609,7 @@ uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_f
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  TRY_OVERLAY(dfd, SelfPath, Xattr(RootFSOverlay::XattrOp::Remove, dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, {name, nullptr, 0, 0}));
 
   FDPathTmpData TmpFilename;
   auto Path = GetEmulatedFDPath(dfd, SelfPath, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, TmpFilename);
@@ -2349,6 +2636,14 @@ void FileManager::UpdatePID(uint32_t PID) {
     RootFSFDInode = 0;
     ProcFDInode = 0;
     return;
+  }
+
+  OverlayFDInode = 0;
+  if (Overlay.Active()) {
+    FDpath = fextl::fmt::format("self/fd/{}", Overlay.UpperDirFD());
+    if (fstatat(ProcFD, FDpath.c_str(), &Buffer, AT_SYMLINK_NOFOLLOW) >= 0) {
+      OverlayFDInode = Buffer.st_ino;
+    }
   }
 
   // And track the ProcFSFD itself
@@ -2395,6 +2690,8 @@ bool FileManager::IsProtectedFile(int ParentDirFD, uint64_t inode) const {
     Match = "/proc";
   } else if (inode == CodeMapInode) {
     Match = "code map";
+  } else if (OverlayFDInode != 0 && inode == static_cast<uint64_t>(OverlayFDInode)) {
+    Match = "RootFS overlay";
   }
   if (Match) {
     struct stat Buffer;

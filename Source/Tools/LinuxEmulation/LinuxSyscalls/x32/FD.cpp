@@ -324,12 +324,20 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(chown32, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
-    uint64_t Result = ::chown(pathname, owner, group);
+    GuestPath Guest_pathname(pathname);
+    if (Guest_pathname.error()) {
+      return Guest_pathname.error();
+    }
+    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Chown(Guest_pathname.c_str(), owner, group);
     SYSCALL_ERRNO();
   });
 
   REGISTER_SYSCALL_IMPL_X32(lchown32, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, uid_t owner, gid_t group) -> uint64_t {
-    uint64_t Result = ::lchown(pathname, owner, group);
+    GuestPath Guest_pathname(pathname);
+    if (Guest_pathname.error()) {
+      return Guest_pathname.error();
+    }
+    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Lchown(Guest_pathname.c_str(), owner, group);
     SYSCALL_ERRNO();
   });
 
@@ -642,6 +650,10 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(getdents64, [](FEXCore::Core::CpuStateFrame* Frame, int fd, void* dirp, uint32_t count) -> uint64_t {
+    if (auto Merged = FEX::HLE::_SyscallHandler->FM.OverlayGetdents64(fd, dirp, count)) {
+      uint64_t Result = *Merged;
+      SYSCALL_ERRNO();
+    }
     uint64_t Result = ::syscall(SYSCALL_DEF(getdents64), static_cast<uint64_t>(fd), dirp, static_cast<uint64_t>(count));
     if (Result != -1) {
       // Walk each offset

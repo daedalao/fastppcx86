@@ -23,10 +23,14 @@ void RegisterFS(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     truncate64, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, uint32_t offset_low, uint32_t offset_high) -> uint64_t {
+      GuestPath Guest_path(path);
+      if (Guest_path.error()) {
+        return Guest_path.error();
+      }
       uint64_t Offset = offset_high;
       Offset <<= 32;
       Offset |= offset_low;
-      uint64_t Result = ::truncate(path, Offset);
+      uint64_t Result = FEX::HLE::_SyscallHandler->FM.Truncate(Guest_path.c_str(), Offset);
       SYSCALL_ERRNO();
     });
 

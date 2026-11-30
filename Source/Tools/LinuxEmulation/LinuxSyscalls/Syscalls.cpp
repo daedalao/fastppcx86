@@ -124,10 +124,14 @@ namespace HardwareTSO {
     void* Probe =
       ::mmap(nullptr, FEXCore::HostPage::Size(), PROT_READ | PROT_WRITE | PROT_SAO_BIT, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (Probe == MAP_FAILED) {
-      fprintf(stderr,
-              "FEX: FEX_HWTSO requested but this kernel/CPU rejected PROT_SAO (errno=%d). "
-              "Falling back to atomic/barrier TSO emulation.\n",
-              errno);
+      if (getenv("FEX_HWTSO")) {
+        fprintf(stderr,
+                "FEX: FEX_HWTSO requested but this kernel/CPU rejected PROT_SAO (errno=%d). "
+                "Falling back to atomic/barrier TSO emulation.\n",
+                errno);
+      } else {
+        LogMan::Msg::IFmt("HWTSO: kernel/CPU rejected PROT_SAO (errno={}); using atomic/barrier TSO emulation", errno);
+      }
       return false;
     }
     // Touch the page so a pathological accept-then-fault setup dies here, at
@@ -316,7 +320,12 @@ inline int Hex(char* dst, uint64_t v) {
 
 template<bool IncrementOffset, typename T>
 uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count) {
-  uint64_t Result = syscall(SYSCALL_DEF(getdents64), static_cast<uint64_t>(fd), dirp, static_cast<uint64_t>(count));
+  uint64_t Result = -1;
+  if (auto Merged = FEX::HLE::_SyscallHandler->FM.OverlayGetdents64(fd, dirp, count)) {
+    Result = *Merged;
+  } else {
+    Result = syscall(SYSCALL_DEF(getdents64), static_cast<uint64_t>(fd), dirp, static_cast<uint64_t>(count));
+  }
 
   // Now copy back in to the array we were given
   if (Result != -1) {
@@ -475,6 +484,9 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   } else {
     // For absolute paths, check the rootfs first (if available)
     if (pathname[0] == '/') {
+      if (SyscallHandler->FM.IsOverlayHidden(pathname)) {
+        return -ENOENT;
+      }
       auto Path = SyscallHandler->FM.GetEmulatedPath(pathname, true);
       if (!Path.empty() && FHU::Filesystem::Exists(Path)) {
         Filename = std::move(Path);

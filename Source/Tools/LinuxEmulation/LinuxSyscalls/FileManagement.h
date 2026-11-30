@@ -26,6 +26,7 @@ $end_info$
 #include <unistd.h>
 
 #include "LinuxSyscalls/EmulatedFiles/EmulatedFiles.h"
+#include "LinuxSyscalls/RootFSOverlay.h"
 
 namespace FEXCore::Context {
 class Context;
@@ -100,6 +101,13 @@ public:
   uint64_t LListxattr(const char* path, char* list, size_t size);
   uint64_t Removexattr(const char* path, const char* name);
   uint64_t LRemovexattr(const char* path, const char* name);
+  // Changes through a descriptor. With the rootfs overlay active, one that
+  // holds a base or host file under a guest-owned prefix changes the overlay
+  // copy instead (RootFSOverlay::DescriptorChange).
+  uint64_t Fchmod(int fd, mode_t mode);
+  uint64_t Fchown(int fd, uid_t owner, gid_t group);
+  uint64_t Fsetxattr(int fd, const char* name, const void* value, size_t size, int flags);
+  uint64_t Fremovexattr(int fd, const char* name);
   struct xattr_args {
     uint64_t value;
     uint32_t size;
@@ -113,6 +121,18 @@ public:
 
   // vfs
   uint64_t Statfs(const char* path, void* buf);
+
+  // The per-user rootfs overlay (RootFSOverlay.h). Inactive when no overlay
+  // directory exists, and then every entry point below behaves exactly as
+  // the raw syscall.
+  bool OverlayActive() const {
+    return Overlay.Active();
+  }
+  uint64_t Mknodat(int dirfd, const char* pathname, mode_t mode, dev_t dev);
+  std::optional<uint64_t> OverlayGetdents64(int fd, void* dirp, uint32_t count);
+  std::optional<uint64_t> Getcwd(char* buf, size_t size);
+  std::optional<uint64_t> OverlaySocket(bool Bind, int fd, const void* addr, uint32_t addrlen);
+  bool IsOverlayHidden(const char* pathname) const;
 
   void UpdatePID(uint32_t PID);
   // Helper to detect FEX-internal files from their inode and parent directory FD.
@@ -195,12 +215,13 @@ private:
   // rootfs accidentally resolving through to the host's PowerPC libncursesw).
   // FollowSymlink: true follows the leaf symlink, false uses O_NOFOLLOW.
   // Returns -1 on error (errno is set). Caller owns returned fd.
-  int OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowSymlink) const;
+  int OpenPathInRootFS(const EmulatedFDPathResult& Path, bool FollowSymlink, int ExtraFlags = 0) const;
 
   std::optional<std::string_view> GetSelf(const char* Pathname) const;
   bool IsSelfNoFollow(const char* Pathname, int flags) const;
 
   bool RootFSPathExists(const char* Filepath) const;
+  bool UseOverlay(int DirFD, const char* Path) const;
   bool IsThunkRedirectableLibraryDir(const char* Path) const;
   size_t GetRootFSPrefixLen(const char* pathname, size_t len, bool AliasedOnly) const;
   ssize_t StripRootFSPrefix(char* pathname, ssize_t len, bool leaky) const;
@@ -231,6 +252,8 @@ private:
   uint32_t CurrentPID {};
   int RootFSFD {AT_FDCWD};
   int ProcFD {0};
+  RootFSOverlay Overlay;
+  int64_t OverlayFDInode = 0;
   int64_t RootFSFDInode = 0;
   int64_t ProcFDInode = 0;
   int64_t CodeMapInode = 0;
