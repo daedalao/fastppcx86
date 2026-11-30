@@ -962,7 +962,7 @@ def adjust_pacman_conf(dest):
         with open(ml) as f:
             existing = f.read()
     active_line = f"Server = {FAST_CDN_MIRROR}/$repo/os/$arch"
-    if active_line not in existing:
+    if not any(ln.strip() == active_line for ln in existing.splitlines()):
         with open(ml, "w") as f:
             f.write("# Configured by fastppcx86 x86_sysroot.py\n" + active_line + "\n\n" + existing)
 
