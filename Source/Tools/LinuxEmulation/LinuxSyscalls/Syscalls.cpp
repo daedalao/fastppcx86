@@ -510,6 +510,13 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       // This is because this path is a symlink to the executing application, which is always `FEX`.
       // ex: JRE and shapez.io do this self-execution.
       Filename = SyscallHandler->Filename();
+
+      if (!Filename.empty() && Filename[0] == '/') {
+        auto Emulated = SyscallHandler->FM.GetEmulatedPath(Filename.c_str(), true);
+        if (!Emulated.empty() && FHU::Filesystem::Exists(Emulated)) {
+          Filename = std::move(Emulated);
+        }
+      }
     }
 
     Type = ELFLoader::ELFContainer::GetELFType(Filename);

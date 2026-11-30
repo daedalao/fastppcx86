@@ -130,13 +130,14 @@ public:
 
   bool ReplaceEmuFd(int fd, int flags, uint32_t mode);
 
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   void TrackFEXFD(int FD) noexcept {
+    if (FD < 0) return;
     std::lock_guard lk(FEXTrackingFDMutex);
     FEXTrackingFDs.emplace(FD);
   }
 
   void RemoveFEXFD(int FD) noexcept {
+    if (FD < 0) return;
     std::lock_guard lk(FEXTrackingFDMutex);
     FEXTrackingFDs.erase(FD);
   }
@@ -148,6 +149,7 @@ public:
   }
 
   bool CheckIfFDInTrackedSet(int FD) const noexcept {
+    if (FD < 0) return false;
     std::lock_guard lk(FEXTrackingFDMutex);
     return FEXTrackingFDs.contains(FD);
   }
@@ -163,23 +165,21 @@ public:
     return false;
   }
 
-#else
-  void TrackFEXFD(int FD) const noexcept {}
-  bool CheckIfFDInTrackedSet(int FD) const noexcept {
-    return false;
+  fextl::vector<int> GetTrackedFDsInRange(unsigned int first, unsigned int last) const noexcept {
+    fextl::vector<int> Result;
+    std::lock_guard lk(FEXTrackingFDMutex);
+    for (int FD : FEXTrackingFDs) {
+      if (FD >= 0 && static_cast<unsigned int>(FD) >= first && static_cast<unsigned int>(FD) <= last) {
+        Result.push_back(FD);
+      }
+    }
+    return Result;
   }
-  void RemoveFEXFD(int FD) const noexcept {}
-  void RemoveFEXFDRange(int begin, int end) const noexcept {}
-  bool CheckIfFDRangeInTrackedSet(int begin, int end) const noexcept {
-    return false;
-  }
-#endif
 
 private:
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   mutable std::mutex FEXTrackingFDMutex;
   fextl::set<int> FEXTrackingFDs;
-#endif
+  int ProtectedCodeMapFD {-1};
 
   using FDPathTmpData = std::array<char[PATH_MAX], 2>;
   struct EmulatedFDPathResult final {

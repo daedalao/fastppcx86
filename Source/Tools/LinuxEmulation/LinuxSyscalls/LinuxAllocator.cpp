@@ -245,8 +245,12 @@ uint64_t MemAllocator32Bit::FindPageRange_TopDown(uint64_t Start, size_t Pages) 
   // has to be the last page of a granule and Pages a granule multiple (the
   // callers round it). Identity at 4K.
   Start = GranuleCeil(Start + 1) - 1;
+  const uint64_t MinStart = BASE_KEY + Pages - 1;
+  if (Start < MinStart) {
+    return 0;
+  }
   // Linear range scan
-  while (Start >= BASE_KEY && Start <= TOP_KEY) {
+  while (Start >= MinStart && Start <= TOP_KEY) {
     bool Free = true;
 
     uint64_t Offset = 0;
@@ -268,7 +272,7 @@ uint64_t MemAllocator32Bit::FindPageRange_TopDown(uint64_t Start, size_t Pages) 
     // blocked too; resume at the last page of the granule below it. Identity at
     // 4K, where this is the old Start -= Offset + 1.
     const uint64_t Blocked = GranuleFloor(Start - Offset);
-    if (Blocked == 0) {
+    if (Blocked < MinStart) {
       return 0;
     }
     Start = Blocked - 1;
@@ -333,10 +337,12 @@ void* MemAllocator32Bit::MmapSubGranule(uintptr_t Addr, size_t Length, int prot,
     }
   }
 
-  // Whole granules were consumed, so mark them used: the scanner must not
-  // propose anything inside them.
-  const uint64_t FirstPage = GranuleFloor(Addr >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT);
-  const uint64_t LastPage = GranuleCeil(FEXCore::AlignUp(End, FEXCore::Utils::FEX_GUEST_PAGE_SIZE) >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT);
+  // Mark only the guest pages as mapped. Both scanners always probe on host
+  // granule boundaries, so any live guest page inside a granule causes the
+  // scanner to reject the whole granule, while avoiding ghost padding bits that
+  // would stop Munmap from ever freeing the granule.
+  const uint64_t FirstPage = Addr >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
+  const uint64_t LastPage = FEXCore::AlignUp(End, FEXCore::Utils::FEX_GUEST_PAGE_SIZE) >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
   SetUsedPages(FirstPage, LastPage - FirstPage);
 
   return reinterpret_cast<void*>(Addr);
@@ -462,23 +468,16 @@ restart: {
     } else if (MappedPtr == MAP_FAILED) {
       ++Collisions;
       // EEXIST: the host has a mapping in this range that MappedPages doesn't
-      // know about. Probe the range and record the colliding pages so the next
-      // scan skips them, rather than re-proposing overlapping ranges one page
-      // at a time and eventually giving up with -EEXIST — an errno mmap can't
-      // legally return, which guest allocators mishandle (steamrt libelf turns
-      // it into a NULL elf_strptr and libcapsule crashes in strstr).
-      bool MarkedAny = false;
-      for (uint64_t Page = LowerPage; Page < UpperPage; ++Page) {
-        unsigned char Vec;
-        if (::mincore(reinterpret_cast<void*>(Page << FEXCore::Utils::FEX_GUEST_PAGE_SHIFT), FEXCore::Utils::FEX_GUEST_PAGE_SIZE, &Vec) == 0) {
-          MappedPages.set(Page);
-          MarkedAny = true;
+      // know about. On a 64K host kernel, mincore requires host-page alignment,
+      // and because the kernel rejected the host-granular request, all granules
+      // in [LowerPage, UpperPage) must be marked used as a unit.
+      SetUsedPages(LowerPage, HostPagesLength);
+      if (SearchDown) {
+        if (LowerPage >= BASE_KEY + HostPagesLength) {
+          BottomPage = LowerPage - 1;
+        } else {
+          BottomPage = Map32Bit ? LastKeyLocation32Bit : LastKeyLocation;
         }
-      }
-      if (!MarkedAny) {
-        // Lost a race with a concurrent unmap; burn one page so every restart
-        // makes forward progress and the scan is guaranteed to terminate.
-        MappedPages.set(LowerPage);
       }
       goto restart;
     } else {
@@ -487,7 +486,7 @@ restart: {
       } else {
         LastScanLocation = UpperPage;
       }
-      SetUsedPages(LowerPage, HostPagesLength);
+      SetUsedPages(LowerPage, PagesLength);
       NoteGranuleProt(LowerPage, HostPagesLength, prot, true);
       if (A32Trace && Collisions != 0) {
         char Buf[192];

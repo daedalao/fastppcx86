@@ -393,7 +393,7 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
  * @return true if the binfmt_misc handlers are installed and being used
  */
 bool QueryInterpreterInstalled(bool ExecutedWithFD, const FEX::Config::PortableInformation& Portable) {
-  if (Portable.IsPortable) {
+  if (Portable.IsPortable || getenv("FEX_DISABLE_BINFMT") != nullptr) {
     // Don't use binfmt interpreter even if it's installed
     return false;
   }
@@ -679,6 +679,7 @@ int main(int argc, char** argv, char** const envp) {
 
   FEXCore::Telemetry::Initialize();
 
+  bool ProgramInRootFS = false;
   if (!LDPath().empty() && Program.ProgramPath.starts_with(LDPath())) {
     // From this point on, ProgramPath needs to not have the LDPath prefixed on to it.
     auto RootFSLength = LDPath().size();
@@ -689,6 +690,7 @@ int main(int argc, char** argv, char** const envp) {
     }
 
     Program.ProgramPath.erase(0, RootFSLength);
+    ProgramInRootFS = true;
   }
 
   bool ProgramExists = InterpreterHandler(&Program.ProgramPath, LDPath(), &Args);
@@ -748,12 +750,30 @@ int main(int argc, char** argv, char** const envp) {
   } else {
     {
       char ExistsTempPath[PATH_MAX];
-      char* RealPath = realpath(Program.ProgramPath.c_str(), ExistsTempPath);
-      if (RealPath) {
-        FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, fextl::string(RealPath));
+      fextl::string ResolvedPath {};
+      if (ProgramInRootFS) {
+        char RootFSTempPath[PATH_MAX];
+        const fextl::string InRootFS = LDPath() + Program.ProgramPath;
+        const char* RealRootFS = realpath(LDPath().c_str(), RootFSTempPath);
+        const char* RealPath = realpath(InRootFS.c_str(), ExistsTempPath);
+        if (RealPath && RealRootFS) {
+          const std::string_view Resolved {RealPath};
+          const std::string_view Root {RealRootFS};
+          if (Resolved.size() > Root.size() && Resolved.starts_with(Root) && Resolved[Root.size()] == '/') {
+            ResolvedPath = fextl::string(Resolved.substr(Root.size()));
+          }
+        }
       } else {
-        // Can happen when jumping in to pressure-vessel.
-        // `/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb` can't get resolved.
+        const char* RealPath = realpath(Program.ProgramPath.c_str(), ExistsTempPath);
+        if (RealPath) {
+          ResolvedPath = RealPath;
+        }
+      }
+
+      if (!ResolvedPath.empty()) {
+        FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, ResolvedPath);
+      } else {
+        // Can happen when jumping in to pressure-vessel, or when a RootFS symlink resolves outside.
         FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, Program.ProgramPath);
       }
     }

@@ -413,6 +413,7 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
   // Keep an fd open for /proc, to bypass chroot-style sandboxes
   ProcFD = FEX::MoveFDOutOfGuestRange(open("/proc", O_RDONLY | O_CLOEXEC));
   if (ProcFD != -1) {
+    TrackFEXFD(ProcFD);
     // Track the st_dev of /proc, to check for inode equality
     struct stat Buffer;
     auto Result = fstat(ProcFD, &Buffer);
@@ -427,7 +428,16 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
 }
 
 FileManager::~FileManager() {
-  close(RootFSFD);
+  if (ProcFD != -1) {
+    RemoveFEXFD(ProcFD);
+    close(ProcFD);
+    ProcFD = -1;
+  }
+  if (RootFSFD != AT_FDCWD && RootFSFD != -1) {
+    RemoveFEXFD(RootFSFD);
+    close(RootFSFD);
+    RootFSFD = AT_FDCWD;
+  }
 }
 
 size_t FileManager::GetRootFSPrefixLen(const char* pathname, size_t len, bool AliasedOnly) const {
@@ -1042,12 +1052,11 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
 }
 
 uint64_t FileManager::Close(int fd) {
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   if (CheckIfFDInTrackedSet(fd)) {
-    LogMan::Msg::EFmt("{} closing FEX FD {}", __func__, fd);
-    RemoveFEXFD(fd);
+    // Internal FEX file descriptors do not exist from the guest's perspective.
+    errno = EBADF;
+    return -1;
   }
-#endif
 
   return ::close(fd);
 }
@@ -1056,14 +1065,43 @@ uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  if (!(flags & CLOSE_RANGE_CLOEXEC) && CheckIfFDRangeInTrackedSet(first, last)) {
-    LogMan::Msg::EFmt("{} closing FEX FDs in range ({}, {})", __func__, first, last);
-    RemoveFEXFDRange(first, last);
+  if (first > last) {
+    errno = EINVAL;
+    return -1;
   }
-#endif
 
-  return ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  auto InternalFDs = GetTrackedFDsInRange(first, last);
+  if (InternalFDs.empty()) {
+    return ::syscall(SYSCALL_DEF(close_range), first, last, flags);
+  }
+
+  std::sort(InternalFDs.begin(), InternalFDs.end());
+
+  uint64_t ret = 0;
+  unsigned int curr = first;
+  for (int fd : InternalFDs) {
+    unsigned int ufd = static_cast<unsigned int>(fd);
+    if (curr < ufd) {
+      int res = ::syscall(SYSCALL_DEF(close_range), curr, ufd - 1, flags);
+      if (res != 0) {
+        ret = res;
+      }
+    }
+    if (ufd == ~0U) {
+      curr = ~0U;
+      break;
+    }
+    curr = ufd + 1;
+  }
+
+  if (curr <= last && curr != 0) {
+    int res = ::syscall(SYSCALL_DEF(close_range), curr, last, flags);
+    if (res != 0) {
+      ret = res;
+    }
+  }
+
+  return ret;
 }
 
 uint64_t FileManager::Stat(const char* pathname, void* buf) {
@@ -1857,6 +1895,16 @@ uint64_t FileManager::Renameat2(int olddirfd, const char* oldpath, int newdirfd,
   // cross-boundary moves. Skip if flags asked for something we can't emulate
   // via copy (RENAME_EXCHANGE, RENAME_NOREPLACE with dest existing).
   if (Result == -1 && errno == EXDEV) {
+    struct stat src_st;
+    bool refuse = (flags & (RENAME_EXCHANGE | RENAME_NOREPLACE)) != 0;
+    if (!refuse && ::fstatat(eff_olddirfd, eff_oldpath, &src_st, AT_SYMLINK_NOFOLLOW) == 0) {
+      refuse = !S_ISREG(src_st.st_mode);
+    }
+    if (refuse) {
+      errno = EXDEV;
+      return -1;
+    }
+
     int src_fd = ::openat(eff_olddirfd, eff_oldpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (src_fd == -1 && errno == ELOOP) {
       src_fd = ::openat(eff_olddirfd, eff_oldpath, O_RDONLY | O_CLOEXEC);
@@ -1894,6 +1942,10 @@ uint64_t FileManager::Renameat2(int olddirfd, const char* oldpath, int newdirfd,
             // Copy succeeded -- now remove the source, mimicking rename.
             ::unlinkat(eff_olddirfd, eff_oldpath, 0);
             Result = 0;
+          } else {
+            const int saved = errno;
+            ::unlinkat(eff_newdirfd, eff_newpath, 0);
+            errno = saved;
           }
         }
       }
@@ -2357,10 +2409,15 @@ bool FileManager::IsProtectedFile(int ParentDirFD, uint64_t inode) const {
 }
 
 void FileManager::SetProtectedCodeMapFD(int FD) {
+  if (ProtectedCodeMapFD != -1) {
+    RemoveFEXFD(ProtectedCodeMapFD);
+  }
+  ProtectedCodeMapFD = FD;
   if (FD == -1) {
     CodeMapInode = 0;
     return;
   }
+  TrackFEXFD(FD);
 
   auto FDPath = fextl::fmt::format("self/fd/{}", FD);
   struct stat Buffer {};
