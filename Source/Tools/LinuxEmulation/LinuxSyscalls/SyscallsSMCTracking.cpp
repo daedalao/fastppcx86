@@ -50,6 +50,7 @@ $end_info$
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/memory.h>
 
+#include "Common/HostPageMapping.h"
 #include "LinuxSyscalls/HostOwnedRanges.h"
 #include "LinuxSyscalls/SMCHostGranule.h"
 #include "LinuxSyscalls/SMCStoreBackpatch.h"
@@ -2244,6 +2245,10 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       }
     }
 
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+      FEX::HostPageMapping::ForgetFallbackRange(Result, Size);
+    }
+
     // FEX_THP=guest (off by default): the one place every guest mmap of either
     // width comes through with its host address in hand. Anonymous private
     // only; the guest's own madvise passes through and wins.
@@ -2349,6 +2354,7 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
 #ifdef ARCHITECTURE_ppc64le
     FEX::HLE::SMCBackpatch::NotePagesUnprotected(reinterpret_cast<uint64_t>(addr), length);
 #endif
+    FEX::HostPageMapping::ForgetFallbackRange(reinterpret_cast<uint64_t>(addr), Size);
     TrackMunmap(Thread, addr, length);
   }
 

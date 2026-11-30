@@ -5,6 +5,7 @@ tags: LinuxSyscalls|syscalls-shared
 $end_info$
 */
 
+#include "Common/HostPageMapping.h"
 #include "LinuxSyscalls/GranuleMemory.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
@@ -34,12 +35,18 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
     // GranuleMemory.h. No-op on a 4K host and for granule-aligned requests.
     uint64_t Emulated {};
     if (FEX::HLE::Granule::Madvise(Frame->Thread, addr, length, advice, &Emulated)) {
+      if (Emulated == 0 && FEX::HostPageMapping::AdviceDiscardsPrivateCopy(advice)) {
+        FEX::HostPageMapping::RestoreAfterDiscard(reinterpret_cast<uint64_t>(addr), length);
+      }
       return Emulated;
     }
 
     uint64_t Result = ::madvise(addr, length, advice);
 
     if (Result != -1) {
+      if (FEX::HostPageMapping::AdviceDiscardsPrivateCopy(advice)) {
+        FEX::HostPageMapping::RestoreAfterDiscard(reinterpret_cast<uint64_t>(addr), length);
+      }
       FEX::HLE::_SyscallHandler->TrackMadvise(Frame->Thread, (uintptr_t)addr, length, advice);
     }
     SYSCALL_ERRNO();

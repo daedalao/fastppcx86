@@ -154,6 +154,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       LogMan::Msg::EFmt("MapFile: pread of PT_LOAD failed, {}, fd: {}\n", errno, file.fd);
       return false;
     }
+    FEX::HostPageMapping::RegisterFallbackRange(Base + Header.p_vaddr, Header.p_filesz, file.fd, Header.p_offset);
 
     // A real file mapping gets the tail of its last page zeroed by the kernel;
     // pread does not. BSS frequently starts inside this tail.

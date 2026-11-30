@@ -25,8 +25,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include <algorithm>
+#include <mutex>
+#include <vector>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -95,6 +100,145 @@ inline bool ReadFully(int FD, void* Dest, size_t Size, uint64_t Offset) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Ranges a 64K fallback turned into anonymous memory
+// ---------------------------------------------------------------------------
+// A MAP_PRIVATE file mapping keeps its file underneath it: MADV_DONTNEED (and
+// MADV_FREE, and MADV_REMOVE) drop the private copy and the next access reads
+// the file again. Anonymous memory has no file underneath, so the same advice
+// zeroes it for good.
+//
+// Record what each fallback covers (the file-backed part only) so a destructive
+// advice can put the file bytes back, including over read-only PT_LOAD segments
+// via /proc/self/mem FOLL_FORCE when direct pread returns EFAULT.
+struct FallbackRange {
+  uint64_t Start {};
+  uint64_t End {}; ///< exclusive, and only as far as the file reaches
+  int FD {-1};     ///< our own high-numbered dup, alive as long as the range is
+  uint64_t Offset {};
+};
+
+inline std::mutex FallbackRangesLock;
+inline std::vector<FallbackRange> FallbackRanges;
+
+inline int DupHighCloexec(int FD) {
+  int Dup = ::fcntl(FD, F_DUPFD_CLOEXEC, 512);
+  if (Dup < 0) {
+    Dup = ::fcntl(FD, F_DUPFD_CLOEXEC, 0);
+  }
+  return Dup;
+}
+
+inline void RegisterFallbackRange(uint64_t Addr, uint64_t Length, int FD, uint64_t Offset) {
+  if (!Length || FD < 0 || FEXCore::HostPage::MatchesGuest()) {
+    return;
+  }
+  const int Dup = DupHighCloexec(FD);
+  if (Dup < 0) {
+    return;
+  }
+  std::lock_guard Lock {FallbackRangesLock};
+  FallbackRanges.push_back(FallbackRange {Addr, Addr + Length, Dup, Offset});
+}
+
+inline void ForgetFallbackRange(uint64_t Addr, uint64_t Length) {
+  if (!Length || FEXCore::HostPage::MatchesGuest()) {
+    return;
+  }
+  const uint64_t End = Addr + Length;
+  std::lock_guard Lock {FallbackRangesLock};
+  if (FallbackRanges.empty()) {
+    return;
+  }
+  std::vector<FallbackRange> Split;
+  auto It = FallbackRanges.begin();
+  while (It != FallbackRanges.end()) {
+    if (It->End <= Addr || It->Start >= End) {
+      ++It;
+      continue;
+    }
+    if (It->Start < Addr) {
+      Split.push_back(FallbackRange {It->Start, Addr, DupHighCloexec(It->FD), It->Offset});
+    }
+    if (It->End > End) {
+      Split.push_back(FallbackRange {End, It->End, DupHighCloexec(It->FD), It->Offset + (End - It->Start)});
+    }
+    ::close(It->FD);
+    It = FallbackRanges.erase(It);
+  }
+  for (auto& Entry : Split) {
+    if (Entry.FD >= 0) {
+      FallbackRanges.push_back(Entry);
+    }
+  }
+}
+
+[[nodiscard]]
+inline bool AdviceDiscardsPrivateCopy(int Advice) {
+  return Advice == MADV_DONTNEED || Advice == MADV_FREE || Advice == MADV_REMOVE;
+}
+
+inline void RestoreSpanFromFile(int FileFD, uint64_t DestAddr, size_t Size, uint64_t FileOffset) {
+  if (ReadFully(FileFD, reinterpret_cast<void*>(DestAddr), Size, FileOffset)) {
+    return;
+  }
+  if (errno != EFAULT) {
+    return;
+  }
+  // Read-only fallback segment (e.g. .rodata / .text): write via /proc/self/mem.
+  const int MemFD = ::open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
+  if (MemFD < 0) {
+    return;
+  }
+  uint8_t Buf[65536];
+  while (Size > 0) {
+    const size_t Chunk = std::min(Size, sizeof(Buf));
+    const ssize_t Rd = ::pread(FileFD, Buf, Chunk, static_cast<off_t>(FileOffset));
+    if (Rd <= 0) {
+      if (Rd < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    size_t Off = 0;
+    while (Off < static_cast<size_t>(Rd)) {
+      const ssize_t Wr = ::pwrite(MemFD, Buf + Off, static_cast<size_t>(Rd) - Off, static_cast<off_t>(DestAddr + Off));
+      if (Wr <= 0) {
+        if (Wr < 0 && errno == EINTR) {
+          continue;
+        }
+        Off = static_cast<size_t>(Rd);
+        Size = 0;
+        break;
+      }
+      Off += static_cast<size_t>(Wr);
+    }
+    if (!Size) {
+      break;
+    }
+    DestAddr += static_cast<size_t>(Rd);
+    FileOffset += static_cast<size_t>(Rd);
+    Size -= static_cast<size_t>(Rd);
+  }
+  ::close(MemFD);
+}
+
+inline void RestoreAfterDiscard(uint64_t Addr, uint64_t Length) {
+  if (!Length || FEXCore::HostPage::MatchesGuest()) {
+    return;
+  }
+  const uint64_t End = Addr + Length;
+  std::lock_guard Lock {FallbackRangesLock};
+  for (const auto& Entry : FallbackRanges) {
+    const uint64_t From = std::max(Entry.Start, Addr);
+    const uint64_t To = std::min(Entry.End, End);
+    if (From >= To) {
+      continue;
+    }
+    RestoreSpanFromFile(Entry.FD, From, To - From, Entry.Offset + (From - Entry.Start));
+  }
+}
+
 /**
  * @brief Emulate one unrepresentable file mapping.
  *
@@ -135,6 +279,7 @@ inline void* MapFilePrivate(MmapFn&& Mmap, MprotectFn&& Mprotect, void* Addr, si
   if (!ReadFully(FD, reinterpret_cast<void*>(Result), Length, Offset)) {
     return reinterpret_cast<void*>(static_cast<int64_t>(-errno));
   }
+  RegisterFallbackRange(Result, Length, FD, Offset);
 
   if (Prot != (PROT_READ | PROT_WRITE)) {
     // Host granularity: a protection finer than the host page cannot be
