@@ -32,7 +32,7 @@ namespace JSON {
   static void LoadJSonConfig(const fextl::string& Config, std::optional<fextl::string> AppName,
                              std::function<void(const char* Name, const char* ConfigString)> Func) {
     fextl::vector<char> Data;
-    if (!FEXCore::FileLoading::LoadFile(Data, Config)) {
+    if (!FEXCore::FileLoading::LoadFile(Data, Config) || Data.empty()) {
       return;
     }
 

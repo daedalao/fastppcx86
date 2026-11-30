@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 FORMAT = "1"
@@ -46,12 +47,74 @@ KEYRING_REVOKED_MEMBER = "usr/share/pacman/keyrings/archlinux-revoked"
 FAST_CDN_MIRROR = "https://geo.mirror.pkgbuild.com"
 PUBLISH_REMOTE = "r2:omarchyppc64le/x86rootfs"
 
+VERBOSE = False
+QUIET_SUMMARY = False
+
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
+def vlog(*a):
+    if VERBOSE:
+        print(*a, file=sys.stderr, flush=True)
+
+
+def fmt_mb(nbytes):
+    return f"{nbytes / (1024 * 1024):.1f} MB"
+
+
+def fmt_mb_pair(done_bytes, total_bytes):
+    return f"{done_bytes / (1024 * 1024):.0f}/{total_bytes / (1024 * 1024):.0f} MB"
+
+
+class ProgressBar:
+    """Compact single-line TTY progress bar on stderr with graceful non-TTY fallback."""
+
+    def __init__(self, label, total):
+        self.label = label
+        self.total = max(1, int(total))
+        self.current = 0
+        self.is_tty = sys.stderr.isatty() and not VERBOSE
+        self.last_draw = 0.0
+        if not self.is_tty and not VERBOSE:
+            log(f"  • {self.label}...")
+
+    def update(self, current, detail="", force=False):
+        self.current = min(max(0, int(current)), self.total)
+        if not self.is_tty:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_draw) < 0.05 and self.current < self.total:
+            return
+        self.last_draw = now
+        cols = shutil.get_terminal_size((80, 24)).columns
+        pct = int((self.current * 100) // self.total)
+        bar_width = 18 if cols >= 92 else 12
+        filled = (self.current * bar_width) // self.total
+        bar = "█" * filled + "░" * (bar_width - filled)
+        suffix = f"  {detail}" if detail else ""
+        line = f"  \033[32m●\033[0m {self.label:<26} [{bar}] {pct:3d}%{suffix}"
+        # Account for the 9 invisible ANSI escape chars when clipping to terminal width
+        max_len = max(40, cols - 1) + 9
+        if len(line) > max_len:
+            line = line[:max_len]
+        sys.stderr.write("\r\033[K" + line)
+        sys.stderr.flush()
+
+    def finish(self, detail=""):
+        suffix = f" ({detail})" if detail else ""
+        if self.is_tty:
+            sys.stderr.write(f"\r\033[K  \033[32m✓\033[0m {self.label}{suffix}\n")
+            sys.stderr.flush()
+        else:
+            log(f"  ✓ {self.label}{suffix}")
+
+
 def die(msg, code=1):
+    if sys.stderr.isatty():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
     log("error: " + msg)
     sys.exit(code)
 
@@ -69,12 +132,18 @@ def repo_file_url(mirror, repo, filename, arch="x86_64"):
     return f"{base}/{repo}/os/{arch}/{filename}"
 
 
-def download(url, dest):
+def download(url, dest, on_chunk=None):
     tmp = dest + ".part"
-    log(f"  fetch {url}")
+    vlog(f"  fetch {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "fastppcx86-sysroot/1"})
     with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, 1 << 20)
+        while True:
+            chunk = r.read(1 << 18)
+            if not chunk:
+                break
+            f.write(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
         lastmod = r.headers.get("Last-Modified", "")
     os.replace(tmp, dest)
     return lastmod
@@ -253,20 +322,28 @@ def cmd_resolve(a):
 
 # --------------------------------------------------------------------------- fetch/verify
 
-def fetch_one(mirrors, repo, filename, sha, cache, want_sig=True, arch="x86_64"):
+def fetch_one(mirrors, repo, filename, sha, cache, want_sig=True, arch="x86_64", on_progress=None):
     dest = os.path.join(cache, filename)
     if os.path.exists(dest) and sha256_file(dest) != sha:
-        log(f"  {filename}: cached copy has wrong sha256, kept as .bad, refetching")
+        vlog(f"  {filename}: cached copy has wrong sha256, kept as .bad, refetching")
         os.replace(dest, dest + ".bad")
     last_err = None
     if not os.path.exists(dest):
         for mir in mirrors:
+            attempt_bytes = 0
+
+            def _chunk(n):
+                nonlocal attempt_bytes
+                attempt_bytes += n
+                if on_progress is not None:
+                    on_progress(attempt_bytes)
+
             try:
-                download(repo_file_url(mir, repo, filename, arch), dest)
+                download(repo_file_url(mir, repo, filename, arch), dest, on_chunk=_chunk)
                 break
             except Exception as e:
                 last_err = e
-                log(f"  {mir}: {e}")
+                vlog(f"  {mir}: {e}")
         else:
             die(f"{filename}: not downloadable from any mirror ({last_err}).")
     got = sha256_file(dest)
@@ -388,24 +465,47 @@ def do_fetch(a, m):
     mirrors = mirrors_of(a, m)
     arch = m.header.get("arch", "x86_64")
     sig = not a.no_verify_signatures
-    kp = fetch_one(mirrors, m.keyring["repo"], m.keyring["filename"], m.keyring["sha256"],
-                   a.cache, sig, arch)
+    ordered = sorted(m.pkgs, key=lambda d: d["name"])
+    total_pkgs = len(ordered) + 1
+    total_bytes = m.keyring["csize"] + sum(p["csize"] for p in ordered)
+    need_download = any(
+        not os.path.exists(os.path.join(a.cache, item["filename"]))
+        for item in [m.keyring] + ordered
+    )
+    label = "Downloading & verifying" if need_download else "Verifying cached packages"
+    bar = ProgressBar(label, total_bytes)
+    done_bytes = 0
+
+    kp = fetch_one(
+        mirrors, m.keyring["repo"], m.keyring["filename"], m.keyring["sha256"],
+        a.cache, sig, arch,
+        on_progress=lambda cur: bar.update(done_bytes + cur, f"{fmt_mb_pair(done_bytes + cur, total_bytes)} (1/{total_pkgs})"),
+    )
+    done_bytes += m.keyring["csize"]
+    bar.update(done_bytes, f"{fmt_mb_pair(done_bytes, total_bytes)} (1/{total_pkgs})")
+
     ver = None
     if sig:
         if not shutil.which("gpg") or not shutil.which("gpgv"):
             die("gpg/gpgv not found; install them or pass --no-verify-signatures")
         ver = Verifier(m, a.cache, kp)
         ver.verify(kp)
+
     paths = []
-    for p in sorted(m.pkgs, key=lambda d: d["name"]):
-        path = fetch_one(mirrors, p["repo"], p["filename"], p["sha256"], a.cache, sig, arch)
+    for idx, p in enumerate(ordered, 2):
+        path = fetch_one(
+            mirrors, p["repo"], p["filename"], p["sha256"], a.cache, sig, arch,
+            on_progress=lambda cur, i=idx: bar.update(done_bytes + cur, f"{fmt_mb_pair(done_bytes + cur, total_bytes)} ({i}/{total_pkgs})"),
+        )
         if ver:
             ver.verify(path)
+        done_bytes += p["csize"]
+        bar.update(done_bytes, f"{fmt_mb_pair(done_bytes, total_bytes)} ({idx}/{total_pkgs})")
         paths.append((p, path))
     if ver:
         ver.close()
-    log(f"fetched {len(paths)} packages: sha256 OK, signatures "
-        f"{'OK (Arch Master Key WoT)' if sig else 'NOT CHECKED'}")
+    sig_note = "PGP + sha256 OK" if sig else "sha256 OK"
+    bar.finish(f"{len(paths)} pkgs, {fmt_mb(sum(p['csize'] for p in ordered))}, {sig_note}")
     return paths
 
 
@@ -526,7 +626,8 @@ def extract(pkgs_paths, dest, force):
     collisions = []
     scriptlets = []
     sources = [(p["name"], path) for p, path in pkgs_paths]
-    for pname, path in sources:
+    bar = ProgressBar("Extracting RootFS", len(sources))
+    for idx, (pname, path) in enumerate(sources, 1):
         links = []
         for mem, fobj in iter_pkg(path):
             rel = safe_rel(mem.name)
@@ -565,7 +666,7 @@ def extract(pkgs_paths, dest, force):
                 os.chmod(full, mem.mode & 0o7777)
                 os.utime(full, (mem.mtime, mem.mtime))
             else:
-                log(f"  skipped special file {rel} ({pname}, type {mem.type!r})")
+                vlog(f"  skipped special file {rel} ({pname}, type {mem.type!r})")
                 continue
         for target, rel, mode in links:
             full = os.path.join(dest, rel)
@@ -574,12 +675,13 @@ def extract(pkgs_paths, dest, force):
                 os.unlink(full)
             shutil.copy2(os.path.join(dest, target), full)
             os.chmod(full, mode)
+        bar.update(idx, f"({idx}/{len(sources)}) {pname}")
     ca_count = populate_ca_bundle(dest)
-    if ca_count:
-        log(f"  populated TLS CA bundle ({ca_count} root certificates)")
     for rel in sorted(dirmodes, key=lambda r: -r.count("/")):
         os.chmod(os.path.join(dest, rel), dirmodes[rel])
     os.chmod(dest, 0o755)
+    ca_note = f", {ca_count} TLS root CAs" if ca_count else ""
+    bar.finish(f"{len(sources)} pkgs{ca_note}")
     return collisions, scriptlets
 
 
@@ -587,52 +689,60 @@ def cmd_extract(a):
     m = Manifest.load(a.manifest)
     paths = do_fetch(a, m)
     dest = os.path.abspath(a.dest)
-    log(f"extracting into {dest}")
+    vlog(f"extracting into {dest}")
     collisions, scriptlets = extract(paths, dest, a.force)
     for rel, o, n in collisions:
-        log(f"  file collision: {rel} from {o} replaced by {n}")
-    log(f"  install scriptlets NOT run: {', '.join(scriptlets) or 'none'}")
-    digest, count = tree_hash(dest, a.contents_out)
-    print(f"sysroot {dest}")
-    print(f"packages {len(paths)} download_bytes {sum(p['csize'] for p, _ in paths)} "
-          f"installed_bytes {sum(p['isize'] for p, _ in paths)}")
-    print(f"entries {count}")
-    print(f"content-hash sha256:{digest}")
+        vlog(f"  file collision: {rel} from {o} replaced by {n}")
+    vlog(f"  install scriptlets NOT run: {', '.join(scriptlets) or 'none'}")
+    digest, count = tree_hash(dest, a.contents_out, show_progress=True)
+    if not QUIET_SUMMARY:
+        print(f"sysroot {dest}")
+        print(f"packages {len(paths)} download_bytes {sum(p['csize'] for p, _ in paths)} "
+              f"installed_bytes {sum(p['isize'] for p, _ in paths)}")
+        print(f"entries {count}")
+        print(f"content-hash sha256:{digest}")
 
 
 # --------------------------------------------------------------------------- hash
 
-def tree_entries(root):
-    out = []
+def tree_entries(root, show_progress=False):
+    all_nodes = []
     for dp, dns, fns in os.walk(root):
         dns.sort()
         for n in dns + fns:
-            p = os.path.join(dp, n)
-            rel = os.path.relpath(p, root)
-            st = os.lstat(p)
-            mode = stat.S_IMODE(st.st_mode)
-            if stat.S_ISLNK(st.st_mode):
-                out.append((rel, f"l {os.readlink(p)}"))
-            elif stat.S_ISDIR(st.st_mode):
-                out.append((rel, f"d {mode:04o}"))
-            elif stat.S_ISREG(st.st_mode):
-                if not mode & 0o400:
-                    os.chmod(p, mode | 0o400)
-                    try:
-                        digest = sha256_file(p)
-                    finally:
-                        os.chmod(p, mode)
-                else:
+            all_nodes.append(os.path.join(dp, n))
+    bar = ProgressBar("Indexing RootFS contents", len(all_nodes)) if show_progress else None
+    out = []
+    for idx, p in enumerate(all_nodes, 1):
+        rel = os.path.relpath(p, root)
+        st = os.lstat(p)
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            out.append((rel, f"l {os.readlink(p)}"))
+        elif stat.S_ISDIR(st.st_mode):
+            out.append((rel, f"d {mode:04o}"))
+        elif stat.S_ISREG(st.st_mode):
+            if not mode & 0o400:
+                os.chmod(p, mode | 0o400)
+                try:
                     digest = sha256_file(p)
-                out.append((rel, f"f {mode:04o} {digest}"))
+                finally:
+                    os.chmod(p, mode)
             else:
-                out.append((rel, f"? {mode:04o}"))
+                digest = sha256_file(p)
+            out.append((rel, f"f {mode:04o} {digest}"))
+        else:
+            out.append((rel, f"? {mode:04o}"))
+        if bar is not None:
+            bar.update(idx, f"({idx}/{len(all_nodes)})")
     out.sort(key=lambda e: e[0].encode("utf-8", "surrogateescape"))
+    if bar is not None:
+        bar.finish(f"{len(out)} files")
     return out
 
 
-def tree_hash(root, contents_out=None):
-    ents = tree_entries(root)
+def tree_hash(root, contents_out=None, show_progress=False):
+    ents = tree_entries(root, show_progress=show_progress)
     h = hashlib.sha256()
     lines = []
     for rel, desc in ents:
@@ -906,8 +1016,9 @@ def bootstrap_packages(a, m, dest, local, installed):
     if sig:
         kp = fetch_one(mirrors, m.keyring["repo"], m.keyring["filename"], m.keyring["sha256"], a.cache, True, arch)
         ver = Verifier(m, a.cache, kp)
-    log(f"bootstrapping {len(selected)} packages into {dest}: {' '.join(selected)}")
-    for name in selected:
+    vlog(f"bootstrapping {len(selected)} packages into {dest}: {' '.join(selected)}")
+    bar = ProgressBar("Installing guest pacman", len(selected))
+    for idx, name in enumerate(selected, 1):
         e = byname[name]
         path = fetch_one(mirrors, e["repo"], e["filename"], e["sha256"], a.cache, sig, arch)
         if ver:
@@ -915,17 +1026,19 @@ def bootstrap_packages(a, m, dest, local, installed):
         info, files, md5s, mtree, install = read_package(path, dest, a.base)
         write_local_entry(local, info, files, md5s, mtree, install, explicit=name in a.packages)
         if install is not None:
-            log(f"  {name}: install scriptlet NOT run")
+            vlog(f"  {name}: install scriptlet NOT run")
+        bar.update(idx, f"({idx}/{len(selected)}) {name}")
     if ver:
         ver.close()
+    bar.finish(f"{len(selected)} pkgs")
     if unmet:
-        log(f"  not installed (--exclude): {' '.join(sorted(set(unmet)))}")
+        vlog(f"  not installed (--exclude): {' '.join(sorted(set(unmet)))}")
     return selected
 
 
 def adjust_pacman_conf(dest):
-    """Enable [multilib], comment out DownloadUser/CheckSpace for rootless overlay use,
-    and ensure /etc/pacman.d/mirrorlist has an active HTTPS mirror."""
+    """Enable [multilib] + Omarchy Color/ILoveCandy, disable sandbox/DownloadUser/CheckSpace
+    for rootless user-namespace use, and ensure /etc/pacman.d/mirrorlist has an active mirror."""
     conf = os.path.join(dest, "etc", "pacman.conf")
     if os.path.exists(conf):
         with open(conf) as f:
@@ -933,11 +1046,25 @@ def adjust_pacman_conf(dest):
         out = []
         i = 0
         has_multilib = any(ln.strip() == "[multilib]" for ln in lines)
+        has_disable_sandbox = any(ln.strip() == "DisableSandbox" for ln in lines)
         while i < len(lines):
             line = lines[i]
+            if line.strip() == "#Color":
+                out.append("Color")
+                if not any(ln.strip() == "ILoveCandy" for ln in lines):
+                    out.append("ILoveCandy")
+                i += 1
+                continue
+            if line.strip() == "#VerbosePkgLists":
+                out.append("VerbosePkgLists")
+                i += 1
+                continue
             if line.startswith("DownloadUser") or line.startswith("CheckSpace"):
                 out.append("# fastppcx86 overlay: disabled for rootless user-namespace pacman")
                 out.append("#" + line)
+                if line.startswith("DownloadUser") and not has_disable_sandbox:
+                    out.append("DisableSandbox")
+                    has_disable_sandbox = True
                 i += 1
                 continue
             if not has_multilib and line.strip() == "#[multilib]":
@@ -1028,25 +1155,35 @@ def cmd_overlay_init(a):
     with open(os.path.join(local, "ALPM_DB_VERSION"), "w") as f:
         f.write(ALPM_DB_VERSION + "\n")
 
-    paths = do_fetch(a, m)
+    if getattr(a, "assume_verified_cache", False):
+        paths = [(p, os.path.join(a.cache, p["filename"])) for p in sorted(m.pkgs, key=lambda d: d["name"])]
+        if any(not os.path.exists(path) for _, path in paths):
+            paths = do_fetch(a, m)
+    else:
+        paths = do_fetch(a, m)
     roots = set(m.roots)
     installed = {}
-    log(f"registering {len(paths)} base packages in {local}")
-    for p, path in paths:
+    vlog(f"registering {len(paths)} base packages in {local}")
+    bar = ProgressBar("Registering base package DB", len(paths))
+    for idx, (p, path) in enumerate(paths, 1):
         info, files, md5s, mtree, install = read_package(path)
         installed[write_local_entry(local, info, files, md5s, mtree, install, explicit=p["name"] in roots)] = info
+        bar.update(idx, f"({idx}/{len(paths)})")
+    bar.finish(f"{len(paths)} base pkgs")
     added = []
     if a.with_pacman:
         added = bootstrap_packages(a, m, dest, local, installed)
         adjust_pacman_conf(dest)
-    print(f"overlay {dest}")
-    print(f"base packages registered {len(paths)}")
-    print(f"packages installed {len(added)}{': ' + ' '.join(added) if added else ''}")
+    if not QUIET_SUMMARY:
+        print(f"overlay {dest}")
+        print(f"base packages registered {len(paths)}")
+        print(f"packages installed {len(added)}{': ' + ' '.join(added) if added else ''}")
 
 
 # --------------------------------------------------------------------------- main
 
 def main():
+    global VERBOSE, QUIET_SUMMARY
     here = os.path.dirname(os.path.abspath(__file__))
     xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
     xdg_cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
@@ -1055,6 +1192,8 @@ def main():
 
     def common(p, fetch=True):
         p.add_argument("--manifest", default=os.path.join(here, "arch-x86-vk.manifest"))
+        p.add_argument("-v", "--verbose", action="store_true", help="log every URL and file collision")
+        p.add_argument("--quiet-summary", action="store_true", help="suppress machine summary lines on stdout")
         if fetch:
             p.add_argument("--cache", default=os.path.join(xdg_cache, "fex-emu", "arch-x86-pkgs"))
             p.add_argument("--mirror", action="append",
@@ -1100,6 +1239,8 @@ def main():
                    help="closure root for --with-pacman (repeatable; default pacman, archlinux-keyring)")
     p.add_argument("--exclude", action="append", help="dependency to leave uninstalled (repeatable)")
     p.add_argument("--repos", default="core,extra,multilib")
+    p.add_argument("--assume-verified-cache", action="store_true",
+                   help="reuse cache files verified by an immediately preceding extract")
     p.set_defaults(fn=cmd_overlay_init)
 
     p = sub.add_parser("publish")
@@ -1111,6 +1252,8 @@ def main():
     p.set_defaults(fn=cmd_publish)
 
     a = ap.parse_args()
+    VERBOSE = bool(getattr(a, "verbose", False))
+    QUIET_SUMMARY = bool(getattr(a, "quiet_summary", False))
     if a.cmd == "resolve" and a.mirror:
         a.mirror = a.mirror[0]
     if a.cmd == "overlay-init" and not a.packages:

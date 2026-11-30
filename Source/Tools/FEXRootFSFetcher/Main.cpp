@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -44,6 +46,7 @@ struct Options {
   bool VerifySignatures {true};
   bool SetDefault {true};
   bool DryRun {false};
+  bool Verbose {false};
   std::optional<bool> Overlay {};
   bool PacmanInit {true};
 };
@@ -169,7 +172,9 @@ bool AskYesNo(const fextl::string& Question) {
   }
 }
 
-int RunCommand(const fextl::vector<fextl::string>& Args, const fextl::vector<std::pair<fextl::string, fextl::string>>& Env = {}) {
+int RunCommand(const fextl::vector<fextl::string>& Args,
+               const fextl::vector<std::pair<fextl::string, fextl::string>>& Env = {},
+               const fextl::string& CaptureLogPath = {}) {
   fextl::vector<const char*> Argv;
   Argv.reserve(Args.size() + 1);
   for (const auto& Arg : Args) {
@@ -185,6 +190,16 @@ int RunCommand(const fextl::vector<fextl::string>& Args, const fextl::vector<std
   if (Pid == 0) {
     for (const auto& [Name, Value] : Env) {
       ::setenv(Name.c_str(), Value.c_str(), 1);
+    }
+    if (!CaptureLogPath.empty()) {
+      const int LogFd = ::open(CaptureLogPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (LogFd >= 0) {
+        ::dup2(LogFd, STDOUT_FILENO);
+        ::dup2(LogFd, STDERR_FILENO);
+        if (LogFd > STDERR_FILENO) {
+          ::close(LogFd);
+        }
+      }
     }
     ::execvp(Argv[0], const_cast<char* const*>(Argv.data()));
     fextl::fmt::print(stderr, "FEXRootFSFetcher: cannot run {}: {}\n", Argv[0], std::strerror(errno));
@@ -214,6 +229,9 @@ fextl::string Quoted(const fextl::string& Arg) {
 }
 
 void PrintCommand(const fextl::vector<fextl::string>& Args, const fextl::vector<std::pair<fextl::string, fextl::string>>& Env = {}) {
+  if (!Opts.Verbose) {
+    return;
+  }
   fextl::string Line;
   auto Append = [&Line](const fextl::string& Text) {
     if (!Line.empty()) {
@@ -405,10 +423,14 @@ bool SetUserDefaultRootFS(const fextl::string& Value) {
     fextl::fmt::print(stderr, "FEXRootFSFetcher: failed to write '{}'.\n", Filename);
     return false;
   }
-  fextl::fmt::print("RootFS \"{}\" written to {}\n", Value, Filename);
+  if (::isatty(STDERR_FILENO) != 0 && !Opts.Verbose) {
+    fextl::fmt::print(stderr, "  \033[32m✓\033[0m Selected default RootFS \"{}\"\n", Value);
+  } else {
+    fextl::fmt::print("  ✓ Selected default RootFS \"{}\" ({})\n", Value, Filename);
+  }
 
   const auto Global = GlobalRootFSSetting();
-  if (!Global.empty() && Global != Value) {
+  if (Opts.Verbose && !Global.empty() && Global != Value) {
     fextl::fmt::print("note: the global config ({}) sets RootFS \"{}\"; the user file above is the higher layer and wins.\n",
                       FEXCore::Config::GetConfigFileLocation(true), Global);
   }
@@ -460,7 +482,7 @@ std::optional<fextl::string> FindEmulator() {
 }
 
 bool BuildOverlay(const fextl::string& ScriptsDir, const fextl::string& ManifestPath, const fextl::string& Base,
-                  const fextl::string& Cache, const fextl::vector<fextl::string>& Mirrors) {
+                  const fextl::string& Cache, const fextl::vector<fextl::string>& Mirrors, bool AssumeVerifiedCache) {
   const fextl::string Overlay = Base + "-overlay";
 
   if (Exists(Overlay) && !DirectoryIsEmpty(Overlay) && !Opts.Force) {
@@ -480,6 +502,14 @@ bool BuildOverlay(const fextl::string& ScriptsDir, const fextl::string& Manifest
     "python3", ScriptsDir + "/x86_sysroot.py", "overlay-init", "--dest", Overlay, "--base", Base, "--manifest", ManifestPath,
     "--cache", Cache, "--with-pacman", "--package", "pacman", "--package", "archlinux-keyring",
   };
+  if (Opts.Verbose) {
+    Args.emplace_back("--verbose");
+  } else {
+    Args.emplace_back("--quiet-summary");
+  }
+  if (AssumeVerifiedCache) {
+    Args.emplace_back("--assume-verified-cache");
+  }
   for (const auto& Mirror : Mirrors) {
     Args.emplace_back("--mirror");
     Args.emplace_back(Mirror);
@@ -488,7 +518,6 @@ bool BuildOverlay(const fextl::string& ScriptsDir, const fextl::string& Manifest
     Args.emplace_back("--no-verify-signatures");
   }
 
-  fextl::fmt::print("\n--- per-user overlay: {}\n", Overlay);
   PrintCommand(Args);
   const int Result = RunCommand(Args);
   if (Result != 0) {
@@ -511,36 +540,86 @@ bool InitGuestPacman(const fextl::string& Base) {
     return false;
   }
 
+  // Write a valid JSON AppConfig override disabling ThunksDB during pacman-key / pacman -Sy
+  // so uninstalled build trees never require /usr/share/fex-emu/GuestThunks just to bootstrap pacman.
+  const fextl::string NoThunksPath = fextl::string {RuntimeDir} + "/no-thunks.json";
+  {
+    std::ofstream NoThunksOut(NoThunksPath.c_str());
+    NoThunksOut << "{\"ThunksDB\":{\"Vulkan\":0,\"GL\":0,\"EGL\":0,\"WaylandClient\":0,\"drm\":0,\"xshmfence\":0,\"asound\":0}}\n";
+  }
+
   fextl::vector<std::pair<fextl::string, fextl::string>> Env {
     {"XDG_RUNTIME_DIR", RuntimeDir},
+    {"FEX_PORTABLE", "1"},
     {"FEX_ROOTFS", Base},
-    // Disable ThunksDB overrides during pacman-key / pacman -Sy so uninstalled build
-    // trees never require /usr/share/fex-emu/GuestThunks just to initialize pacman.
-    {"FEX_APP_CONFIG", "/dev/null"},
+    {"FEX_APP_CONFIG", NoThunksPath},
+    {"FEX_SILENTLOG", "1"},
   };
 
-  const std::array<fextl::vector<fextl::string>, 3> Steps {{
-    {"unshare", "-r", *Emulator, "/usr/bin/pacman-key", "--init"},
-    {"unshare", "-r", *Emulator, "/usr/bin/pacman-key", "--populate", "archlinux"},
-    {"unshare", "-r", *Emulator, "/usr/bin/pacman", "-Sy"},
+  struct PacmanStep {
+    const char* RunningLabel;
+    const char* DoneLabel;
+    fextl::vector<fextl::string> Cmd;
+  };
+  const std::array<PacmanStep, 3> Steps {{
+    {"Initializing guest pacman keyring", "Initialized guest pacman keyring",
+     {"unshare", "-r", *Emulator, "/usr/bin/pacman-key", "--init"}},
+    {"Populating Arch Linux signing keys", "Populated Arch Linux signing keys",
+     {"unshare", "-r", *Emulator, "/usr/bin/pacman-key", "--populate", "archlinux"}},
+    {"Syncing core, extra, and multilib databases", "Synced core, extra, and multilib databases",
+     {"unshare", "-r", *Emulator, "/usr/bin/pacman", "-Sy"}},
   }};
 
-  fextl::fmt::print("\n--- guest pacman\n");
+  const bool IsTty = ::isatty(STDERR_FILENO) != 0 && !Opts.Verbose;
+  const fextl::string StepLogPath = Opts.Verbose ? fextl::string {} : (fextl::string {RuntimeDir} + "/pacman-step.log");
+
+  auto CleanupRuntime = [&]() {
+    const fextl::vector<fextl::string> KillGpg {"unshare", "-r", *Emulator, "/usr/bin/gpgconf", "--kill", "gpg-agent"};
+    (void)RunCommand(KillGpg, Env, "/dev/null");
+    std::error_code Ec;
+    std::filesystem::remove_all(RuntimeDir, Ec);
+  };
+
   for (const auto& Step : Steps) {
-    PrintCommand(Step, Env);
-    const int Result = RunCommand(Step, Env);
+    if (IsTty) {
+      fextl::fmt::print(stderr, "\r\033[K  \033[32m●\033[0m {}...", Step.RunningLabel);
+      std::fflush(stderr);
+    } else if (!Opts.Verbose) {
+      fextl::fmt::print(stderr, "  • {}...\n", Step.RunningLabel);
+      std::fflush(stderr);
+    }
+    PrintCommand(Step.Cmd, Env);
+    const int Result = RunCommand(Step.Cmd, Env, StepLogPath);
     if (Result != 0) {
-      fextl::fmt::print(stderr, "\nFEXRootFSFetcher: that step exited {}. The rootfs and the overlay are in place; "
-                                "guest pacman is not initialised yet. Re-run the three commands above by hand "
-                                "(they need a user namespace: 'unshare -r' must be permitted).\n",
-                        Result);
-      ::rmdir((fextl::string {RuntimeDir} + "/fex-emu").c_str());
-      ::rmdir(RuntimeDir);
+      if (IsTty) {
+        fextl::fmt::print(stderr, "\r\033[K  \033[31m✗\033[0m {} (exit {})\n", Step.RunningLabel, Result);
+      }
+      if (!StepLogPath.empty()) {
+        std::ifstream LogIn(StepLogPath.c_str());
+        std::string Line;
+        while (std::getline(LogIn, Line)) {
+          fextl::fmt::print(stderr, "    {}\n", Line);
+        }
+      }
+      fextl::fmt::print(stderr,
+                        "\nFEXRootFSFetcher: '{}' exited {}. The rootfs and overlay are in place; "
+                        "to retry guest pacman setup manually:\n"
+                        "  FEX_PORTABLE=1 FEX_ROOTFS={} unshare -r {} /usr/bin/pacman-key --init\n"
+                        "  FEX_PORTABLE=1 FEX_ROOTFS={} unshare -r {} /usr/bin/pacman-key --populate archlinux\n"
+                        "  FEX_PORTABLE=1 FEX_ROOTFS={} unshare -r {} /usr/bin/pacman -Sy\n",
+                        Step.RunningLabel, Result, Base, *Emulator, Base, *Emulator, Base, *Emulator);
+      CleanupRuntime();
       return false;
     }
+    if (IsTty) {
+      fextl::fmt::print(stderr, "\r\033[K  \033[32m✓\033[0m {}\n", Step.DoneLabel);
+      std::fflush(stderr);
+    } else if (!Opts.Verbose) {
+      fextl::fmt::print(stderr, "  ✓ {}\n", Step.DoneLabel);
+      std::fflush(stderr);
+    }
   }
-  ::rmdir((fextl::string {RuntimeDir} + "/fex-emu").c_str());
-  ::rmdir(RuntimeDir);
+  CleanupRuntime();
   return true;
 }
 
@@ -573,25 +652,19 @@ int CommandBuild(const fextl::string& NameArgument) {
   }
   const auto Mirrors = EffectiveMirrors(Summary);
 
-  fextl::fmt::print("fastppcx86 rootfs build\n");
-  fextl::fmt::print("  manifest    {} ({})\n", Picked->Path, Picked->Summary);
-  fextl::fmt::print("  packages    {} pinned, {} to download, {} installed\n", Summary.Packages, HumanBytes(Summary.Download),
-                    HumanBytes(Summary.Installed));
-  if (!Mirrors.empty()) {
-    fextl::fmt::print("  mirror      {}\n", Mirrors.front());
-    for (size_t i = 1; i < Mirrors.size(); ++i) {
-      fextl::fmt::print("              {} (fallback {})\n", Mirrors[i], i);
+  fextl::fmt::print("Provisioning {} ({}, {} installed)\n", Name, HumanBytes(Summary.Download), HumanBytes(Summary.Installed));
+  if (Opts.Verbose) {
+    fextl::fmt::print("  manifest    {} ({})\n", Picked->Path, Picked->Summary);
+    if (!Mirrors.empty()) {
+      fextl::fmt::print("  mirror      {}\n", Mirrors.front());
+      for (size_t i = 1; i < Mirrors.size(); ++i) {
+        fextl::fmt::print("              {} (fallback {})\n", Mirrors[i], i);
+      }
     }
-  }
-  fextl::fmt::print("  signatures  {}\n", Opts.VerifySignatures ? "verified against pinned Arch Linux Master Keys" :
-                                                                 "NOT VERIFIED (--no-verify-signatures): sha256 pins only");
-  fextl::fmt::print("  cache       {}\n", Cache);
-  fextl::fmt::print("  destination {}\n", Dest);
-  if (WantOverlay) {
-    fextl::fmt::print("  overlay     {}-overlay, with guest pacman ([multilib] enabled){}\n", Dest,
-                      Opts.PacmanInit ? " (pacman-key --init, --populate archlinux, pacman -Sy)" : " (--no-pacman-init)");
-  } else {
-    fextl::fmt::print("  overlay     none (--no-overlay)\n");
+    fextl::fmt::print("  signatures  {}\n", Opts.VerifySignatures ? "verified against pinned Arch Linux Master Keys" :
+                                                                    "NOT VERIFIED (--no-verify-signatures): sha256 pins only");
+    fextl::fmt::print("  cache       {}\n", Cache);
+    fextl::fmt::print("  destination {}\n", Dest);
   }
 
   if (Exists(Dest) && !DirectoryIsEmpty(Dest) && !Opts.Force) {
@@ -624,6 +697,11 @@ int CommandBuild(const fextl::string& NameArgument) {
     "python3", *ScriptsDir + "/x86_sysroot.py", "extract", "--manifest", Picked->Path, "--cache", Cache, "--dest", Dest,
     "--contents-out", Contents,
   };
+  if (Opts.Verbose) {
+    Args.emplace_back("--verbose");
+  } else {
+    Args.emplace_back("--quiet-summary");
+  }
   for (const auto& Mirror : Mirrors) {
     Args.emplace_back("--mirror");
     Args.emplace_back(Mirror);
@@ -635,7 +713,6 @@ int CommandBuild(const fextl::string& NameArgument) {
     Args.emplace_back("--force");
   }
 
-  fextl::fmt::print("\n");
   PrintCommand(Args);
   const int Result = RunCommand(Args);
   if (Result != 0) {
@@ -651,19 +728,10 @@ int CommandBuild(const fextl::string& NameArgument) {
   }
   if (Verdict.Verdict == FEX::RootFSCheck::Verdict::UNVERIFIED) {
     fextl::fmt::print("\nwarning: {}.\n", Verdict.Reason);
-  } else {
+  } else if (Opts.Verbose) {
     const auto* MName = FEX::RootFSCheck::MachineName(Verdict.Machine);
     fextl::fmt::print("\nverified {} ({} is {})\n", MName ? MName : "x86", Verdict.Probe, MName ? MName : "x86");
-  }
-  fextl::fmt::print("contents listing {}\n", Contents);
-
-  bool OverlayOK = true;
-  bool PacmanOK = true;
-  if (WantOverlay) {
-    OverlayOK = BuildOverlay(*ScriptsDir, Picked->Path, Dest, Cache, Mirrors);
-    if (OverlayOK && Opts.PacmanInit) {
-      PacmanOK = InitGuestPacman(Dest);
-    }
+    fextl::fmt::print("contents listing {}\n", Contents);
   }
 
   if (Opts.SetDefault) {
@@ -671,15 +739,21 @@ int CommandBuild(const fextl::string& NameArgument) {
     if (!SetUserDefaultRootFS(Value)) {
       return 1;
     }
-  } else {
+  } else if (Opts.Verbose) {
     fextl::fmt::print("\n(--no-set-default) Select it with FEX_ROOTFS={} or 'FEXRootFSFetcher default {}'.\n", Name, Name);
   }
 
-  fextl::fmt::print("\nDone. Run a guest program with: FEX /usr/bin/uname -m\n");
-  if (WantOverlay && OverlayOK && PacmanOK) {
-    fextl::fmt::print("Install into the guest (including Steam from multilib) with:\n"
-                      "  XDG_RUNTIME_DIR=$(mktemp -d) FEX_ROOTFS={} unshare -r FEX /usr/bin/pacman -S <package>\n",
-                      Name);
+  bool OverlayOK = true;
+  bool PacmanOK = true;
+  if (WantOverlay) {
+    OverlayOK = BuildOverlay(*ScriptsDir, Picked->Path, Dest, Cache, Mirrors, true);
+    if (OverlayOK && Opts.PacmanInit) {
+      PacmanOK = InitGuestPacman(Dest);
+    }
+  }
+
+  if (Opts.Verbose) {
+    fextl::fmt::print("\nDone. Run a guest program with: FEX /usr/bin/uname -m\n");
   }
   return (OverlayOK && PacmanOK) ? 0 : 1;
 }
@@ -850,7 +924,7 @@ int CommandOverlay(const fextl::string& NameArgument) {
     return 0;
   }
 
-  if (!BuildOverlay(*ScriptsDir, Picked->Path, Base, Cache, Mirrors)) {
+  if (!BuildOverlay(*ScriptsDir, Picked->Path, Base, Cache, Mirrors, false)) {
     return 1;
   }
   if (Opts.PacmanInit && !InitGuestPacman(Base)) {
@@ -922,6 +996,7 @@ Command ParseArguments(int argc, char** argv) {
   Parser.add_option("--no-pacman-init").action("store_true").help("create the overlay but skip pacman-key/pacman -Sy");
   Parser.add_option("--emulator").help("the FEX binary guest pacman runs under (default: next to this tool)");
   Parser.add_option("--dry-run").action("store_true").help("print what would be built and stop");
+  Parser.add_option("-v", "--verbose").action("store_true").help("print detailed commands and package extraction logs");
   Parser.add_option("-y", "--assume-yes").action("store_true").help("do not prompt");
 
   optparse::Values Options = Parser.parse_args(argc, argv);
@@ -945,6 +1020,7 @@ Command ParseArguments(int argc, char** argv) {
   Opts.Force = Options.is_set_by_user("force");
   Opts.SetDefault = !Options.is_set_by_user("no_set_default");
   Opts.DryRun = Options.is_set_by_user("dry_run");
+  Opts.Verbose = Options.is_set_by_user("verbose");
   Opts.AssumeYes = Options.is_set_by_user("assume_yes");
   Opts.PacmanInit = !Options.is_set_by_user("no_pacman_init");
   if (Options.is_set_by_user("emulator")) {
