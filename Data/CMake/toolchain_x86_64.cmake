@@ -18,7 +18,7 @@ list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ENABLE_CLANG_THUNKS X86_DEV_ROO
 # even though -m elf_x86_64 was passed. Pointing --sysroot at the real cross
 # sysroot fixes it. On an x86_64 host there is nothing to do.
 set(X86_64_CROSS_SYSROOT "" CACHE PATH "Sysroot containing x86_64 libc/CRT objects for cross-building thunks")
-if (NOT X86_64_CROSS_SYSROOT AND NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+if (NOT X86_64_CROSS_SYSROOT AND (NOT X86_DEV_ROOTFS OR X86_DEV_ROOTFS STREQUAL "/") AND NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   foreach(_candidate /usr/x86_64-pc-linux-gnu /usr/x86_64-linux-gnu /usr/x86_64-unknown-linux-gnu)
     if (EXISTS "${_candidate}/lib/Scrt1.o" OR EXISTS "${_candidate}/usr/lib/Scrt1.o")
       set(X86_64_CROSS_SYSROOT "${_candidate}" CACHE PATH "" FORCE)

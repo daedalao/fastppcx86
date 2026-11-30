@@ -40,7 +40,11 @@ endif()
 # Skipped when the x86 cross toolchain supplies the c++ headers instead: two
 # competing bits/c++config.h in the search path is how layouts go subtly
 # wrong.
-if (NOT THUNKGEN_X86_CROSS_CXX_DIR AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|powerpc64)")
+# Only fall back to injecting host ppc64le C++ platform headers on the command
+# line when neither a cross toolchain nor an X86_DEV_ROOTFS sysroot is set;
+# when X86_DEV_ROOTFS is set, thunkgen's main.cpp injects the host platform C++
+# directory exclusively on the host pass so GuestTool never sees ppc64le headers.
+if (NOT THUNKGEN_X86_CROSS_CXX_DIR AND (NOT X86_DEV_ROOTFS OR X86_DEV_ROOTFS STREQUAL "/") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|powerpc64)")
   set(_PPC_CXX_PLATFORM_INC "")
   file(GLOB _PPC_CXX_DIRS /usr/include/c++/*/powerpc64le-*linux-gnu)
   foreach(_d ${_PPC_CXX_DIRS})

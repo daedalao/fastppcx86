@@ -594,7 +594,7 @@ add_subdirectory(FEXHeaderUtils/)
 add_subdirectory(CodeEmitter/)
 add_subdirectory(FEXCore/)
 
-if (ARCHITECTURE_arm64 AND NOT MINGW AND NOT BUILD_STEAM_SUPPORT)
+if ((ARCHITECTURE_arm64 OR ARCHITECTURE_ppc64le) AND NOT MINGW AND NOT BUILD_STEAM_SUPPORT)
   # Binfmt_misc files must be installed prior to Source/ installs
   add_subdirectory(Data/binfmts/)
 endif()
@@ -690,7 +690,11 @@ if (BUILD_THUNKS)
   # global symbol namespace and Grimrock segfaults during GL setup. The
   # gcc-built stub keeps them static and runs fine. Decouple the two rather
   # than force the host thunks off clang as well.
-  option(ENABLE_CLANG_GUEST_THUNKS "Build the guest stub libraries with clang instead of gcc" OFF)
+  # ThunkLibs/include/common/Guest.h marks FEX_PACKFN_LINKAGE hidden under
+  # clang and GuestLibs links with --exclude-libs,ALL so neither fexfn_pack_*
+  # nor static C++ runtime helpers leak into RTLD_GLOBAL namespaces.
+  set(ENABLE_CLANG_GUEST_THUNKS ${ENABLE_CLANG_THUNKS} CACHE BOOL
+      "Build the guest stub libraries with clang instead of gcc")
 
   # The 32-bit guest stubs need their own switch. toolchain_x86_32.cmake's gcc
   # branch hardcodes the Debian triple x86_64-linux-gnu-gcc and needs 32-bit
@@ -769,8 +773,8 @@ if (BUILD_THUNKS)
       CODE "message(\"-- Installing: guest-libs\")"
       CODE "
         execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
-          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest)"
-      DEPENDS guest-libs
+          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest
+          COMMAND_ERROR_IS_FATAL ANY)"
       COMPONENT Runtime)
 
     add_custom_target(uninstall_guest-libs
@@ -783,8 +787,8 @@ if (BUILD_THUNKS)
         CODE "message(\"-- Installing: guest-libs-32\")"
         CODE "
           execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
-            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest_32)"
-        DEPENDS guest-libs-32
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest_32
+            COMMAND_ERROR_IS_FATAL ANY)"
         COMPONENT Runtime)
 
       add_custom_target(uninstall_guest-libs-32

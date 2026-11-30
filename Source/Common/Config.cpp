@@ -624,7 +624,10 @@ fextl::string GetDataDirectory(bool Global, const PortableInformation& PortableI
   const char* DataOverride = getenv("FEX_APP_DATA_LOCATION");
 
   if (PortableInfo.IsPortable && (Global || !DataOverride)) {
-    return fextl::fmt::format("{}/fex-emu/", PortableInfo.InterpreterPath);
+    auto PortableDir = fextl::fmt::format("{}/fex-emu/", PortableInfo.InterpreterPath);
+    if (FHU::Filesystem::Exists(PortableDir) || ::access(PortableInfo.InterpreterPath.c_str(), W_OK) == 0) {
+      return PortableDir;
+    }
   }
 
   if (Global) {
@@ -656,7 +659,10 @@ fextl::string GetDataDirectory(bool Global, const PortableInformation& PortableI
 fextl::string GetConfigDirectory(bool Global, const PortableInformation& PortableInfo) {
   const char* ConfigOverride = getenv("FEX_APP_CONFIG_LOCATION");
   if (PortableInfo.IsPortable && Global) {
-    return fextl::fmt::format("{}/fex-emu/", PortableInfo.InterpreterPath);
+    auto PortableDir = fextl::fmt::format("{}/fex-emu/", PortableInfo.InterpreterPath);
+    if (FHU::Filesystem::Exists(PortableDir) || ::access(PortableInfo.InterpreterPath.c_str(), W_OK) == 0) {
+      return PortableDir;
+    }
   } else if (ConfigOverride && !Global) {
     fextl::string AppConfigStr = ConfigOverride;
     if (FHU::Filesystem::IsRelative(AppConfigStr)) {

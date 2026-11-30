@@ -14,6 +14,7 @@ $end_info$
 #include <dlfcn.h>
 
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,6 +26,137 @@ $end_info$
 #include <string>
 
 #include <ranges>
+
+#ifdef IS_32BIT_THUNK
+#include <mutex>
+#include <vector>
+
+namespace {
+// Unified 32-bit token registry for opaque Wayland client objects (wl_proxy*,
+// wl_display*, wl_surface*, wl_event_queue*). Inline protocol wrappers in
+// wayland-client-protocol.h cast wl_display* and wl_surface* directly to
+// wl_proxy*, so all Wayland object pointers share a single token table.
+struct WaylandHandleRegistry {
+  static constexpr uint32_t TokenBase = 0xFC00'0000u;
+  std::mutex Mutex;
+  std::vector<void*> ByIndex {nullptr};
+  std::unordered_map<void*, uint32_t> ToToken;
+
+  uint32_t TokenFor(void* Host) {
+    if (!Host) {
+      return 0;
+    }
+    std::lock_guard lk {Mutex};
+    if (auto It = ToToken.find(Host); It != ToToken.end()) {
+      return It->second;
+    }
+    const uint32_t Token = TokenBase + static_cast<uint32_t>(ByIndex.size());
+    ByIndex.push_back(Host);
+    ToToken.emplace(Host, Token);
+    return Token;
+  }
+
+  void* ForToken(uint32_t Token) {
+    if (!Token) {
+      return nullptr;
+    }
+    std::lock_guard lk {Mutex};
+    const uint32_t Index = Token - TokenBase;
+    if (Token < TokenBase || Index >= ByIndex.size()) {
+      return reinterpret_cast<void*>(static_cast<uintptr_t>(Token));
+    }
+    return ByIndex[Index];
+  }
+};
+
+WaylandHandleRegistry WaylandObjects;
+
+// Low-4GB bump arena for guest-visible wl_interface / wl_message metadata and
+// interned C strings. Host operator new / dlopen rodata on ppc64le live above
+// 4 GiB and cannot be stored in 32-bit guest_layout<T*> fields.
+void* WaylandLow32Alloc(size_t Size, size_t Align = 8) {
+  static std::mutex Mutex;
+  static uint8_t* Pool = nullptr;
+  static size_t PoolOff = 0;
+  static size_t PoolCap = 0;
+
+  if (Size == 0) {
+    Size = 1;
+  }
+  std::lock_guard lk {Mutex};
+  size_t AlignedOff = (PoolOff + (Align - 1)) & ~(Align - 1);
+  if (!Pool || AlignedOff + Size > PoolCap) {
+    const size_t PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t AllocSize = std::max<size_t>({64 * 1024, PageSize, (Size + PageSize - 1) & ~(PageSize - 1)});
+    void* P = nullptr;
+    if (FEX::HLE::AllocateLow32HostRange) {
+      P = FEX::HLE::AllocateLow32HostRange(AllocSize);
+      if (P && ::mprotect(P, AllocSize, PROT_READ | PROT_WRITE) != 0) {
+        P = nullptr;
+      }
+    }
+    if (!P) {
+      for (uintptr_t Addr = 0x6f00'0000; Addr >= 0x1000'0000; Addr -= 0x100'0000) {
+        void* Cand = ::mmap(reinterpret_cast<void*>(Addr), AllocSize, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (Cand != MAP_FAILED) {
+          if (FEX::HLE::ReserveLow32HostRange) {
+            FEX::HLE::ReserveLow32HostRange(reinterpret_cast<uintptr_t>(Cand), AllocSize);
+          }
+          P = Cand;
+          break;
+        }
+      }
+    }
+    if (!P || (reinterpret_cast<uintptr_t>(P) >> 32) != 0) {
+      fprintf(stderr, "FEX FATAL: libwayland-client-host could not allocate low-4GB metadata arena\n");
+      std::abort();
+    }
+    Pool = static_cast<uint8_t*>(P);
+    PoolCap = AllocSize;
+    AlignedOff = 0;
+  }
+  void* Ret = Pool + AlignedOff;
+  PoolOff = AlignedOff + Size;
+  return Ret;
+}
+
+uint32_t WaylandInternLow32String(const char* Str) {
+  if (!Str) {
+    return 0;
+  }
+  static std::mutex StrMutex;
+  static std::unordered_map<std::string, uint32_t> Interned;
+  std::lock_guard lk {StrMutex};
+  std::string Key {Str};
+  if (auto It = Interned.find(Key); It != Interned.end()) {
+    return It->second;
+  }
+  char* Copy = static_cast<char*>(WaylandLow32Alloc(Key.size() + 1, 1));
+  std::memcpy(Copy, Key.c_str(), Key.size() + 1);
+  const uint32_t Addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Copy));
+  Interned.emplace(std::move(Key), Addr);
+  return Addr;
+}
+} // namespace
+
+#define FEX_WL_HANDLE_TOKEN(TYPE)                                                 \
+  template<>                                                                      \
+  struct host_layout<TYPE*> {                                                     \
+    TYPE* data;                                                                   \
+    explicit host_layout(const guest_layout<TYPE*>& guest)                        \
+      : data(static_cast<TYPE*>(WaylandObjects.ForToken(guest.data))) {}          \
+  };                                                                              \
+  inline guest_layout<TYPE*> to_guest(const host_layout<TYPE*>& from) {           \
+    return guest_layout<TYPE*> {.data = WaylandObjects.TokenFor(from.data)};      \
+  }
+
+FEX_WL_HANDLE_TOKEN(wl_proxy)
+FEX_WL_HANDLE_TOKEN(wl_display)
+FEX_WL_HANDLE_TOKEN(wl_surface)
+FEX_WL_HANDLE_TOKEN(wl_event_queue)
+#undef FEX_WL_HANDLE_TOKEN
+#endif
 
 template<>
 struct guest_layout<wl_argument> {
@@ -166,6 +298,33 @@ static wl_proxy* fexfn_impl_libwayland_client_wl_proxy_create(wl_proxy* proxy, g
   return fexldr_ptr_libwayland_client_wl_proxy_create(proxy, host_interface);
 }
 
+static uint32_t fexfn_impl_libwayland_client_wl_display_get_protocol_error(
+    wl_display* display, guest_layout<const wl_interface**> interface_out_raw, uint32_t* id) {
+  const wl_interface* host_iface = nullptr;
+#ifdef IS_32BIT_THUNK
+  auto* interface_out = reinterpret_cast<uint32_t*>(interface_out_raw.force_get_host_pointer());
+#else
+  auto** interface_out = interface_out_raw.force_get_host_pointer();
+#endif
+  uint32_t code = fexldr_ptr_libwayland_client_wl_display_get_protocol_error(
+      display, interface_out ? &host_iface : nullptr, id);
+  if (interface_out) {
+    uintptr_t mapped = 0;
+    for (const auto& [guest_ptr, host_ptr] : guest_to_host_interface) {
+      if (host_ptr == host_iface) {
+        mapped = reinterpret_cast<uintptr_t>(guest_ptr);
+        break;
+      }
+    }
+#ifdef IS_32BIT_THUNK
+    *interface_out = static_cast<uint32_t>(mapped);
+#else
+    *interface_out = mapped ? reinterpret_cast<const wl_interface*>(mapped) : host_iface;
+#endif
+  }
+  return code;
+}
+
 #define WL_CLOSURE_MAX_ARGS 20
 static auto fex_wl_remap_argument_list(guest_layout<wl_argument*> args, const wl_message& message) {
 #ifndef IS_32BIT_THUNK
@@ -173,14 +332,23 @@ static auto fex_wl_remap_argument_list(guest_layout<wl_argument*> args, const wl
   wl_argument* host_args = host_layout<wl_argument*> {args}.data;
   return std::span<wl_argument, WL_CLOSURE_MAX_ARGS> {host_args, WL_CLOSURE_MAX_ARGS};
 #else
-  // Return a new array of elements zero-extended to 64-bit
-  std::array<wl_argument, WL_CLOSURE_MAX_ARGS> host_args;
-  int arg_count = std::ranges::count_if(std::string_view {message.signature}, [](char c) { return isalpha(static_cast<unsigned char>(c)); });
-  for (int i = 0; i < arg_count; ++i) {
-    // NOTE: wl_argument can store a pointer argument, so for 32-bit guests
-    //       we need to make sure the upper 32-bits are explicitly zeroed
-    std::memset(&host_args[i], 0, sizeof(host_args[i]));
-    std::memcpy(&host_args[i], &args.get_pointer()[i], sizeof(args.get_pointer()[i]));
+  // Return a new array of elements zero-extended to 64-bit, translating object
+  // tokens ('o') back to real host wl_object* pointers.
+  std::array<wl_argument, WL_CLOSURE_MAX_ARGS> host_args {};
+  const char* sig = message.signature ? message.signature : "";
+  int i = 0;
+  for (; *sig && i < WL_CLOSURE_MAX_ARGS; ++sig) {
+    if (!isalpha(static_cast<unsigned char>(*sig))) {
+      continue;
+    }
+    const uint32_t raw = args.get_pointer()[i].data;
+    if (*sig == 'o') {
+      host_args[i].o = static_cast<wl_object*>(WaylandObjects.ForToken(raw));
+    } else {
+      std::memset(&host_args[i], 0, sizeof(host_args[i]));
+      std::memcpy(&host_args[i], &raw, sizeof(raw));
+    }
+    ++i;
   }
   return host_args;
 #endif
@@ -255,8 +423,26 @@ static auto CallGuestPtrWithWaylandArray(Args... args, wl_array* array) -> Resul
 
   GuestStackBumpAllocator GuestStack;
 
-  auto* guest_array = GuestStack.New<guest_layout<wl_array>>(to_guest(to_host_layout(*array)));
-  guest_layout<wl_array*> guest_array_ptr = {.data = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(guest_array))};
+  guest_layout<wl_array*> guest_array_ptr {.data = 0};
+  if (array) {
+    uint32_t guest_data_ptr = 0;
+    if (array->size > 0 && array->data) {
+      uintptr_t host_data = reinterpret_cast<uintptr_t>(array->data);
+      if ((host_data >> 32) == 0) {
+        guest_data_ptr = static_cast<uint32_t>(host_data);
+      } else {
+        void* copied = WaylandLow32Alloc(array->size, 8);
+        std::memcpy(copied, array->data, array->size);
+        guest_data_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(copied));
+      }
+    }
+    guest_layout<wl_array> relocated {};
+    relocated.data.size.data = static_cast<uint32_t>(array->size);
+    relocated.data.alloc.data = static_cast<uint32_t>(array->alloc);
+    relocated.data.data.data = guest_data_ptr;
+    auto* guest_array = GuestStack.New<guest_layout<wl_array>>(relocated);
+    guest_array_ptr.data = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(guest_array));
+  }
 
   auto& packed_args = *GuestStack.New<PackedArgumentsType>(to_guest(to_host_layout(args))..., guest_array_ptr);
 
@@ -466,6 +652,17 @@ void fexfn_impl_libwayland_client_fex_wl_exchange_interface_pointer(guest_layout
   auto& guest_interface = *guest_interface_raw.get_pointer();
   auto& host_interface = guest_to_host_interface[reinterpret_cast<guest_layout<const wl_interface>*>(&guest_interface)];
   host_interface = reinterpret_cast<wl_interface*>(dlsym(fexldr_ptr_libwayland_client_so, name));
+  if (!host_interface && std::strcmp(name, "wl_fixes_interface") == 0) {
+    static const wl_interface* kFixesTypes[] = {nullptr};
+    static const wl_message kFixesMethods[] = {
+      {"destroy", "", kFixesTypes},
+      {"destroy_registry", "o", kFixesTypes},
+    };
+    static wl_interface kFallbackFixesInterface = {
+      "wl_fixes", 1, 2, kFixesMethods, 0, nullptr,
+    };
+    host_interface = &kFallbackFixesInterface;
+  }
   if (!host_interface) {
     fprintf(stderr, "Could not find host interface corresponding to %p (%s)\n", &guest_interface, name);
     std::abort();
@@ -491,21 +688,61 @@ void fexfn_impl_libwayland_client_fex_wl_exchange_interface_pointer(guest_layout
 #ifndef IS_32BIT_THUNK
   memcpy(&guest_interface, host_interface, sizeof(wl_interface));
 #else
-  guest_interface = to_guest(to_host_layout(*host_interface));
-
-  // NOTE: These arrays are complements to global symbols in the guest, so we
-  //       never explicitly free this memory
-  guest_interface.data.methods.data = (uintptr_t)new guest_layout<wl_message>[host_interface->method_count];
-  for (int i = 0; i < host_interface->method_count; ++i) {
-    guest_interface.data.methods.get_pointer()[i] = to_guest(to_host_layout(host_interface->methods[i]));
-    guest_interface.data.methods.get_pointer()[i].data.types = to_guest(to_host_layout(host_interface->methods[i].types));
+  static std::vector<std::pair<uint32_t*, const wl_interface*>> pending_type_slots;
+  const uint32_t self_guest_addr = static_cast<uint32_t>(source_addr);
+  for (const auto& [slot, target_host_iface] : pending_type_slots) {
+    if (target_host_iface == host_interface) {
+      *slot = self_guest_addr;
+    }
   }
 
-  guest_interface.data.events.data = (uintptr_t)new guest_layout<wl_message>[host_interface->event_count];
-  for (int i = 0; i < host_interface->event_count; ++i) {
-    guest_interface.data.events.get_pointer()[i] = to_guest(to_host_layout(host_interface->events[i]));
-    guest_interface.data.events.get_pointer()[i].data.types = to_guest(to_host_layout(host_interface->events[i].types));
-  }
+  auto resolve_or_defer_type = [&](uint32_t* slot, const wl_interface* target_host_iface) {
+    if (!target_host_iface) {
+      *slot = 0;
+      return;
+    }
+    for (const auto& [known_guest_ptr, known_host_ptr] : guest_to_host_interface) {
+      if (known_host_ptr == target_host_iface) {
+        *slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(known_guest_ptr));
+        return;
+      }
+    }
+    *slot = 0;
+    pending_type_slots.emplace_back(slot, target_host_iface);
+  };
+
+  auto populate_messages = [&](const wl_message* host_msgs, int count) -> uint32_t {
+    if (count <= 0 || !host_msgs) {
+      return 0;
+    }
+    auto* guest_msgs = static_cast<guest_layout<wl_message>*>(
+        WaylandLow32Alloc(sizeof(guest_layout<wl_message>) * static_cast<size_t>(count), alignof(uint32_t)));
+    for (int i = 0; i < count; ++i) {
+      guest_msgs[i].data.name.data = WaylandInternLow32String(host_msgs[i].name);
+      guest_msgs[i].data.signature.data = WaylandInternLow32String(host_msgs[i].signature);
+      const int num_types = static_cast<int>(std::ranges::count_if(
+          std::string_view {host_msgs[i].signature ? host_msgs[i].signature : ""},
+          [](char c) { return isalpha(static_cast<unsigned char>(c)); }));
+      if (num_types > 0 && host_msgs[i].types) {
+        auto* guest_types = static_cast<uint32_t*>(
+            WaylandLow32Alloc(sizeof(uint32_t) * static_cast<size_t>(num_types), alignof(uint32_t)));
+        for (int t = 0; t < num_types; ++t) {
+          resolve_or_defer_type(&guest_types[t], host_msgs[i].types[t]);
+        }
+        guest_msgs[i].data.types.data = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(guest_types));
+      } else {
+        guest_msgs[i].data.types.data = 0;
+      }
+    }
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(guest_msgs));
+  };
+
+  guest_interface.data.name.data = WaylandInternLow32String(host_interface->name);
+  guest_interface.data.version.data = host_interface->version;
+  guest_interface.data.method_count.data = host_interface->method_count;
+  guest_interface.data.methods.data = populate_messages(host_interface->methods, host_interface->method_count);
+  guest_interface.data.event_count.data = host_interface->event_count;
+  guest_interface.data.events.data = populate_messages(host_interface->events, host_interface->event_count);
 #endif
 
   // TODO: Disabled until we ensure the interface data is indeed stored in rodata
@@ -526,6 +763,45 @@ void fexfn_impl_libwayland_client_fex_wl_get_interface_event_name(wl_proxy* prox
 
 void fexfn_impl_libwayland_client_fex_wl_get_interface_event_signature(wl_proxy* proxy, int i, char* out) {
   strcpy(out, get_proxy_interface(proxy)->events[i].signature);
+}
+
+uint64_t fexfn_impl_libwayland_client_fex_wl_get_proxy_interface_guest_ptr(wl_proxy* proxy) {
+  const wl_interface* host_iface = get_proxy_interface(proxy);
+  for (const auto& [guest_ptr, host_ptr] : guest_to_host_interface) {
+    if (host_ptr == host_iface) {
+      return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(guest_ptr));
+    }
+  }
+#ifdef IS_32BIT_THUNK
+  return 0;
+#else
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_iface));
+#endif
+}
+
+int fexfn_impl_libwayland_client_fex_wl_display_dispatch_timeout_ns(
+    wl_display* display, wl_event_queue* queue, int has_timeout, int64_t tv_sec, int64_t tv_nsec) {
+  struct timespec ts {};
+  const struct timespec* ts_ptr = nullptr;
+  if (has_timeout) {
+    ts.tv_sec = static_cast<time_t>(tv_sec);
+    ts.tv_nsec = static_cast<long>(tv_nsec);
+    ts_ptr = &ts;
+  }
+  if (queue) {
+    using fn_t = int (*)(wl_display*, wl_event_queue*, const struct timespec*);
+    static auto fn = reinterpret_cast<fn_t>(dlsym(fexldr_ptr_libwayland_client_so, "wl_display_dispatch_queue_timeout"));
+    if (fn) {
+      return fn(display, queue, ts_ptr);
+    }
+    return fexldr_ptr_libwayland_client_wl_display_dispatch_queue(display, queue);
+  }
+  using fn_t = int (*)(wl_display*, const struct timespec*);
+  static auto fn = reinterpret_cast<fn_t>(dlsym(fexldr_ptr_libwayland_client_so, "wl_display_dispatch_timeout"));
+  if (fn) {
+    return fn(display, ts_ptr);
+  }
+  return fexldr_ptr_libwayland_client_wl_display_dispatch(display);
 }
 
 EXPORTS(libwayland_client)

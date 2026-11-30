@@ -4,6 +4,7 @@
 #include "llvm/Support/Signals.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -124,6 +125,27 @@ int main(int argc, char* const argv[]) {
     if (target_abi == "-guest") {
       const char* platform = is_32bit_guest ? "i686-linux-gnu" : "x86_64-linux-gnu";
       append_x86_rootfs_includes(AdjustedArgs, platform);
+    } else {
+#if defined(__powerpc64__)
+      // Arch POWER installs platform C++ headers under powerpc64le-unknown-linux-gnu
+      // while Clang's default GCC triple lookup checks powerpc64le-linux-gnu.
+      // Inject this ONLY on the host pass so GuestTool's x86/i686 sysroot never
+      // sees ppc64le bits/c++config.h.
+      std::error_code ec;
+      if (std::filesystem::is_directory("/usr/include/c++", ec)) {
+        for (const auto& ver : std::filesystem::directory_iterator("/usr/include/c++", ec)) {
+          if (!ver.is_directory(ec)) continue;
+          for (const char* triple : {"powerpc64le-unknown-linux-gnu", "powerpc64le-linux-gnu"}) {
+            auto cand = ver.path() / triple;
+            if (std::filesystem::exists(cand / "bits" / "c++config.h", ec)) {
+              AdjustedArgs.push_back("-isystem");
+              AdjustedArgs.push_back(cand.string());
+              break;
+            }
+          }
+        }
+      }
+#endif
     }
 
     return AdjustedArgs;

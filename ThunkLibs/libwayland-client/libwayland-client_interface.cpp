@@ -1,5 +1,6 @@
 #include <common/GeneratorInterface.h>
 
+#include <stdint.h>
 #include <wayland-client.h>
 
 template<auto>
@@ -80,9 +81,31 @@ template<>
 struct fex_gen_config<wl_display_connect_to_fd> {};
 template<>
 struct fex_gen_config<wl_display_get_fd> {};
+template<>
+struct fex_gen_config<wl_display_get_protocol_error> : fexgen::custom_host_impl {};
+template<>
+struct fex_gen_param<wl_display_get_protocol_error, 1, const wl_interface**> : fexgen::ptr_passthrough {};
 
 template<>
 struct fex_gen_config<wl_event_queue_destroy> {};
+
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12290
+template<>
+struct fex_gen_config<wl_display_create_queue_with_name> {};
+template<>
+struct fex_gen_config<wl_display_set_max_buffer_size> {};
+template<>
+struct fex_gen_config<wl_event_queue_get_name> {};
+template<>
+struct fex_gen_config<wl_proxy_get_queue> {};
+#endif
+
+#if WAYLAND_VERSION_MAJOR * 10000 + WAYLAND_VERSION_MINOR * 100 + WAYLAND_VERSION_MICRO >= 12490
+template<>
+struct fex_gen_config<wl_display_dispatch_pending_single> {};
+template<>
+struct fex_gen_config<wl_display_dispatch_queue_pending_single> {};
+#endif
 
 template<>
 struct fex_gen_config<wl_proxy_add_listener> : fexgen::custom_host_impl, fexgen::custom_guest_entrypoint {};
@@ -100,6 +123,8 @@ template<>
 struct fex_gen_config<wl_proxy_create_wrapper> {};
 template<>
 struct fex_gen_config<wl_proxy_get_class> {};
+template<>
+struct fex_gen_config<wl_proxy_get_display> {};
 template<>
 struct fex_gen_config<wl_proxy_get_id> {};
 template<>
@@ -167,3 +192,9 @@ struct fex_gen_config<fex_wl_get_interface_event_name> : fexgen::custom_host_imp
 void fex_wl_get_interface_event_signature(wl_proxy*, int, char*);
 template<>
 struct fex_gen_config<fex_wl_get_interface_event_signature> : fexgen::custom_host_impl {};
+uint64_t fex_wl_get_proxy_interface_guest_ptr(wl_proxy*);
+template<>
+struct fex_gen_config<fex_wl_get_proxy_interface_guest_ptr> : fexgen::custom_host_impl {};
+int fex_wl_display_dispatch_timeout_ns(wl_display*, wl_event_queue*, int, int64_t, int64_t);
+template<>
+struct fex_gen_config<fex_wl_display_dispatch_timeout_ns> : fexgen::custom_host_impl {};

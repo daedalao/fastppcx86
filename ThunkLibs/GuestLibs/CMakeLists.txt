@@ -237,7 +237,7 @@ function(add_guest_lib NAME SONAME)
   # This means it will only ever open the handle with `dlopen("linux-vdso.so.1", RTLD_GLOBAL | RTLD_NOLOAD);
   # Note that this doesn't have a lib prefix, and also since it doesn't exist on the filesystem, it can never
   # Actually load from a path.
-  target_link_options(${NAME}-guest PRIVATE "LINKER:-soname,${SONAME}")
+  target_link_options(${NAME}-guest PRIVATE "LINKER:-soname,${SONAME}" "LINKER:--exclude-libs,ALL")
   set_target_properties(${NAME}-guest PROPERTIES NO_SONAME ON)
 
   if (GENERATE_GUEST_INSTALL_TARGETS)

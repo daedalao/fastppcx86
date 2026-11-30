@@ -48,7 +48,7 @@ extern "C" void BROKEN_INSTALL___TRIED_LOADING_AARCH64_BUILD_OF_GUEST_THUNK();
 // not support aliasing to static functions. Make them regular non-static
 // functions on that compiler instead, hence.
 #if defined(__clang__)
-#define FEX_PACKFN_LINKAGE
+#define FEX_PACKFN_LINKAGE __attribute__((visibility("hidden")))
 #else
 #define FEX_PACKFN_LINKAGE static
 #endif
