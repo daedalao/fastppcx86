@@ -78,11 +78,11 @@ fextl::string GetServerLockFolder() {
 }
 
 fextl::string GetServerLockFile() {
-  return GetServerLockFolder() + "Server.lock";
+  return fextl::fmt::format("{}Server-{}.lock", GetServerLockFolder(), ::getuid());
 }
 
 fextl::string GetServerRootFSLockFile() {
-  return GetServerLockFolder() + "RootFS.lock";
+  return fextl::fmt::format("{}RootFS-{}.lock", GetServerLockFolder(), ::getuid());
 }
 
 fextl::string GetTempFolder() {
