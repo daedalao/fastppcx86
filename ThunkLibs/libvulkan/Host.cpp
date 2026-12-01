@@ -271,23 +271,35 @@ static void fexfn_impl_libvulkan_Vulkan_SetGuestXSync(uintptr_t GuestTarget, uin
   MakeHostTrampolineForGuestFunctionAt(GuestTarget, GuestUnpacker, &x11_manager.GuestXSync);
 }
 
+static void fexfn_impl_libvulkan_Vulkan_SetGuestXcbSync(uintptr_t GuestTarget, uintptr_t GuestUnpacker) {
+  MakeHostTrampolineForGuestFunctionAt(GuestTarget, GuestUnpacker, &x11_manager.GuestXcbSync);
+}
+
 static void fexfn_impl_libvulkan_Vulkan_SetGuestXDisplayString(uintptr_t GuestTarget, uintptr_t GuestUnpacker) {
   MakeHostTrampolineForGuestFunctionAt(GuestTarget, GuestUnpacker, &x11_manager.GuestXDisplayString);
 }
 
 void fex_custom_repack_entry(host_layout<VkXcbSurfaceCreateInfoKHR>& to, const guest_layout<VkXcbSurfaceCreateInfoKHR>& from) {
-  // TODO: xcb_aux_sync?
   to.data.connection = x11_manager.GuestToHostConnection(const_cast<xcb_connection_t*>(from.data.connection.force_get_host_pointer()));
+  // Ensure any XCreateWindow queued on the guest xcb connection has been
+  // processed by the X server before vkCreateXcbSurfaceKHR queries the XID on
+  // the intermediary host connection.
+  x11_manager.GuestSyncForHostConnection(to.data.connection);
 }
 
 bool fex_custom_repack_exit(guest_layout<VkXcbSurfaceCreateInfoKHR>&, const host_layout<VkXcbSurfaceCreateInfoKHR>&) {
-  // TODO: xcb_sync?
   // Input-only struct; see the note on fex_custom_repack_exit(VkInstanceCreateInfo).
   return true;
 }
 
 void fex_custom_repack_entry(host_layout<VkXlibSurfaceCreateInfoKHR>& to, const guest_layout<VkXlibSurfaceCreateInfoKHR>& from) {
   to.data.dpy = x11_manager.GuestToHostDisplay(const_cast<Display*>(from.data.dpy.force_get_host_pointer()));
+  // GuestToHostDisplay only syncs the guest Display on its very first mapping
+  // (which vkGetPhysicalDeviceXlibPresentationSupportKHR typically consumes
+  // before any window exists). Sync explicitly here so a newly created guest
+  // Window XID is visible to the X server before host vkCreateXlibSurfaceKHR
+  // queries it, matching libGL_Host's XID-taking GLX entry points.
+  x11_manager.GuestSyncForHostDisplay(to.data.dpy);
 }
 
 bool fex_custom_repack_exit(guest_layout<VkXlibSurfaceCreateInfoKHR>&, const host_layout<VkXlibSurfaceCreateInfoKHR>& from) {

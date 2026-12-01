@@ -45,7 +45,15 @@ using GLIBC_MALLOC_Hook = void* (*)(size_t, const void* caller);
 using GLIBC_REALLOC_Hook = void* (*)(void*, size_t, const void* caller);
 using GLIBC_FREE_Hook = void (*)(void*, const void* caller);
 
-fextl::unique_ptr<Alloc::HostAllocator> Alloc64 {};
+// Deliberately raw (not unique_ptr): OSAllocator_64Bit is intrusively placed
+// inside its own stolen [2^47, 2^48) arena and backs every host thread stack,
+// signal altstack, JIT code buffer, and fextl allocation. Registering a
+// __cxa_atexit destructor for it causes any worker-thread exit() (for example
+// from a host library error handler that bypasses ClearHooks() in main) to run
+// ~OSAllocator_64Bit and munmap [0x800004200000, 0x1000000000000) out from
+// under its own host stack and every sibling thread before exit_group. The
+// kernel reclaims the address space atomically on process exit.
+Alloc::HostAllocator* Alloc64 {};
 
 void* FEX_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
   void* Result = Alloc64->Mmap(addr, length, prot, flags, fd, offset);
@@ -105,7 +113,7 @@ static void AssignHookOverrides(size_t PageSize) {
 }
 
 void SetupHooks(size_t PageSize) {
-  Alloc64 = Alloc::OSAllocator::Create64BitAllocator();
+  Alloc64 = Alloc::OSAllocator::Create64BitAllocator().release();
   AssignHookOverrides(PageSize);
 }
 
@@ -114,7 +122,7 @@ void ClearHooks() {
   FEXCore::Allocator::mmap = ::mmap;
   FEXCore::Allocator::munmap = ::munmap;
 
-  Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Alloc64));
+  Alloc64 = nullptr;
 }
 #pragma GCC diagnostic pop
 
@@ -303,7 +311,7 @@ fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t PageSize) {
   uintptr_t End48BitVA = 0x1'0000'0000'0000ULL;
   auto Regions = StealMemoryRegion(Begin48BitVA, End48BitVA);
 
-  Alloc64 = Alloc::OSAllocator::Create64BitAllocatorWithRegions(Regions);
+  Alloc64 = Alloc::OSAllocator::Create64BitAllocatorWithRegions(Regions).release();
   AssignHookOverrides(PageSize);
 
   return Regions;

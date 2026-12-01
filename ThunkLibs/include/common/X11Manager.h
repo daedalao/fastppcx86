@@ -26,8 +26,10 @@ using guest_size_t = size_t;
 struct X11Manager {
   std::mutex mutex;
 
-  // Maps guest connection to intermediary host connection
+  // Maps guest connection to intermediary host connection, plus reverse index
+  // for GuestSyncForHostConnection.
   std::unordered_map<xcb_connection_t*, xcb_connection_t*> connections;
+  std::unordered_map<const xcb_connection_t*, xcb_connection_t*> connections_reverse;
 
   xcb_connection_t* GuestToHostConnection(xcb_connection_t* GuestConnection) {
     std::unique_lock lock(mutex);
@@ -48,8 +50,29 @@ struct X11Manager {
         fprintf(stderr, "ERROR: Could not open xcb connection\n");
         std::abort();
       }
+      connections_reverse.emplace(it->second, GuestConnection);
     }
     return it->second;
+  }
+
+  // Sync the GUEST xcb connection for a host connection before an XID-taking
+  // WSI entry point (e.g. vkCreateXcbSurfaceKHR) queries a newly minted Window
+  // on the intermediary host connection. Must NOT hold `mutex` across the
+  // guest callback.
+  void GuestSyncForHostConnection(const xcb_connection_t* host) {
+    if (!GuestXcbSync || !host) {
+      return;
+    }
+    xcb_connection_t* guest = nullptr;
+    {
+      std::unique_lock lock(mutex);
+      if (auto it = connections_reverse.find(host); it != connections_reverse.end()) {
+        guest = it->second;
+      }
+    }
+    if (guest) {
+      GuestXcbSync(guest);
+    }
   }
 
   // Maps guest display to intermediary host display, plus the reverse index
@@ -244,7 +267,43 @@ struct X11Manager {
     return func(Dis);
   }
 
+  // Guest applications (Wine winex11.so, SDL, GLFW, Chromium) install their own
+  // non-fatal XSetErrorHandler on GUEST libX11, which never reaches HOST libX11.
+  // Leaving _XDefaultError armed on the intermediary host Display* causes benign
+  // cross-connection XID teardown races (BadWindow / BadDrawable / GLXBadWindow)
+  // to call exit(1) and terminate the process. Install a non-aborting handler on
+  // host libX11 unless FEX_X11_FATAL_ERRORS=1 is explicitly requested.
+  static int NonFatalHostXErrorHandler(Display*, XErrorEvent* ev) {
+    static const bool Debug = [] {
+      const char* d1 = getenv("FEX_X11MANAGER_DEBUG");
+      const char* d2 = getenv("FEX_LIBGL_DEBUG");
+      return (d1 && *d1 != '0') || (d2 && *d2 != '0');
+    }();
+    if (Debug && ev) {
+      fprintf(stderr, "[X11Manager] Non-fatal host X11 error: code=%u request=%u.%u resource=0x%lx serial=%lu\n",
+              static_cast<unsigned>(ev->error_code), static_cast<unsigned>(ev->request_code),
+              static_cast<unsigned>(ev->minor_code), static_cast<unsigned long>(ev->resourceid),
+              static_cast<unsigned long>(ev->serial));
+    }
+    return 0;
+  }
+
+  static void EnsureHostXErrorHandlerInstalled() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      const char* fatal = getenv("FEX_X11_FATAL_ERRORS");
+      if (fatal && *fatal == '1') {
+        return;
+      }
+      using XSetErrorHandler_t = int (*(*)(int (*)(Display*, XErrorEvent*)))(Display*, XErrorEvent*);
+      if (auto setter = reinterpret_cast<XSetErrorHandler_t>(dlsym(GetLibX11(), "XSetErrorHandler"))) {
+        setter(NonFatalHostXErrorHandler);
+      }
+    });
+  }
+
   static Display* HostXOpenDisplay(const char* Name) {
+    EnsureHostXErrorHandlerInstalled();
     static auto func = reinterpret_cast<decltype(&XOpenDisplay)>(dlsym(GetLibX11(), "XOpenDisplay"));
     return func(Name);
   }
@@ -256,6 +315,7 @@ struct X11Manager {
 
   // NOTE: Struct pointers are replaced by void* to avoid involving data layout conversion here.
   int (*GuestXSync)(void*, int) = nullptr;
+  int (*GuestXcbSync)(void*) = nullptr;
   void* (*GuestXGetVisualInfo)(void*, guest_long, void*, int*) = nullptr;
 
   // XDisplayString internally just reads data from _XDisplay's internal struct definition.

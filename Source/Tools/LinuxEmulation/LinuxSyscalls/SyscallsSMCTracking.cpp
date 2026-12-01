@@ -2233,6 +2233,19 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       // letting it through preserves both the exact errno its callers test for
       // and the right answer in the one case this table cannot see -- a host
       // range released after the snapshot that is genuinely free again.
+      const uint64_t GuestAddr = reinterpret_cast<uint64_t>(addr);
+      if (Size == 0 || Size > FEX::HLE::X86_64_USER_VA_LIMIT) {
+        return reinterpret_cast<void*>(-ENOMEM);
+      }
+      if (KernelFlags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (GuestAddr >= FEX::HLE::X86_64_USER_VA_LIMIT || FEX::HLE::X86_64_USER_VA_LIMIT - Size < GuestAddr) {
+          return reinterpret_cast<void*>(-ENOMEM);
+        }
+      } else if (GuestAddr != 0 &&
+                 (GuestAddr >= FEX::HLE::X86_64_USER_VA_LIMIT || FEX::HLE::X86_64_USER_VA_LIMIT - Size < GuestAddr)) {
+        addr = nullptr;
+      }
+
       if ((KernelFlags & MAP_FIXED) && !(KernelFlags & MAP_FIXED_NOREPLACE) &&
           HostOwnedRanges::Overlaps(reinterpret_cast<uint64_t>(addr), Size)) {
         HostOwnedRanges::ReportRefusal("mmap", reinterpret_cast<uint64_t>(addr), Size);
@@ -2355,8 +2368,12 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
       // is in HostOwnedRanges (it is snapshotted before any guest mapping
       // exists), so this can only ever refuse a request that was going to be
       // fatal.
-      if (HostOwnedRanges::Overlaps(reinterpret_cast<uint64_t>(addr), Size)) {
-        HostOwnedRanges::ReportRefusal("munmap", reinterpret_cast<uint64_t>(addr), Size);
+      const uint64_t GuestAddr = reinterpret_cast<uint64_t>(addr);
+      if (Size == 0 || GuestAddr >= FEX::HLE::X86_64_USER_VA_LIMIT || FEX::HLE::X86_64_USER_VA_LIMIT - Size < GuestAddr) {
+        return -EINVAL;
+      }
+      if (HostOwnedRanges::Overlaps(GuestAddr, Size)) {
+        HostOwnedRanges::ReportRefusal("munmap", GuestAddr, Size);
         return -EINVAL;
       }
       Result = ::munmap(addr, length);

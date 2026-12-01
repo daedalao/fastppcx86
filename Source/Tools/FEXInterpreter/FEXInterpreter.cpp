@@ -339,7 +339,10 @@ fextl::unique_ptr<FEX::HLE::MemAllocator> InitAllocator(bool Is64Bit) {
 
 void Shutdown(fextl::vector<FEXCore::Allocator::MemoryRegion>&& MemoryRegions) {
   FEXCore::Allocator::ClearHooks();
-  FEXCore::Allocator::ReclaimMemoryRegion(MemoryRegions);
+  // Leave the stolen [2^47, 2^48) arena mapped until exit_group: fextl/rpmalloc
+  // allocations inside it remain live across Telemetry::Shutdown, Profiler::Shutdown,
+  // and C++ static destructors (the same reason ClearHooks leaks Alloc64).
+  (void)MemoryRegions;
 }
 } // namespace FEX::Allocator
 

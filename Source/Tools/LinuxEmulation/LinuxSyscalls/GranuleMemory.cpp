@@ -368,18 +368,27 @@ struct UsdMirror {
   uint64_t GuestPage;
   const uint8_t* Live;
 };
-std::mutex UsdMirrorMutex;
-fextl::vector<UsdMirror> UsdMirrors;
-fextl::unique_ptr<FEXCore::Threads::Thread> UsdThread;
-pid_t UsdThreadPid = 0;
+struct UsdMirrorState {
+  std::mutex Mutex;
+  fextl::vector<UsdMirror> Mirrors;
+  fextl::unique_ptr<FEXCore::Threads::Thread> Thread;
+  pid_t ThreadPid = 0;
+};
+// Immortal heap state: UsdRefreshThread loops until exit_group, so __cxa_atexit
+// must never destroy Mirrors or Mutex while the refresher thread is running.
+UsdMirrorState& GetUsdMirrorState() {
+  static UsdMirrorState* State = new UsdMirrorState();
+  return *State;
+}
 
 void* UsdRefreshThread(void*) {
   FEX::HLE::ThreadManager::SetThreadName("FEX:usdrefresh");
   const pid_t Self = ::getpid();
+  auto& State = GetUsdMirrorState();
   for (;;) {
     {
-      std::lock_guard lk {UsdMirrorMutex};
-      for (const auto& M : UsdMirrors) {
+      std::lock_guard lk {State.Mutex};
+      for (const auto& M : State.Mirrors) {
         // Nine words per page: for each clock High2Time, LowPart, High1Time.
         uint32_t Words[9];
         struct iovec Local[9];
@@ -414,13 +423,14 @@ void* UsdRefreshThread(void*) {
 // process (not a forked parent's) has the refresher running. Called with the
 // VMATracking lock held; the thread creation is short and takes no FEX lock.
 void RegisterUsdMirror(uint64_t GuestPage, const uint8_t* Live) {
-  std::lock_guard lk {UsdMirrorMutex};
-  UsdMirrors.push_back({GuestPage, Live});
-  if (!UsdThread || UsdThreadPid != ::getpid()) {
+  auto& State = GetUsdMirrorState();
+  std::lock_guard lk {State.Mutex};
+  State.Mirrors.push_back({GuestPage, Live});
+  if (!State.Thread || State.ThreadPid != ::getpid()) {
     const uint64_t OldMask = FEX::HLE::ThreadManager::SetSignalMask(~0ULL);
-    UsdThread = FEXCore::Threads::Thread::Create(UsdRefreshThread, nullptr);
+    State.Thread = FEXCore::Threads::Thread::Create(UsdRefreshThread, nullptr);
     FEX::HLE::ThreadManager::SetSignalMask(OldMask);
-    UsdThreadPid = ::getpid();
+    State.ThreadPid = ::getpid();
   }
 }
 } // namespace

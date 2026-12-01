@@ -30,10 +30,13 @@ struct fex_gen_type {};
 
 // internal use
 void Vulkan_SetGuestXSync(uintptr_t, uintptr_t);
+void Vulkan_SetGuestXcbSync(uintptr_t, uintptr_t);
 void Vulkan_SetGuestXGetVisualInfo(uintptr_t, uintptr_t);
 void Vulkan_SetGuestXDisplayString(uintptr_t, uintptr_t);
 template<>
 struct fex_gen_config<Vulkan_SetGuestXSync> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
+template<>
+struct fex_gen_config<Vulkan_SetGuestXcbSync> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
 template<>
 struct fex_gen_config<Vulkan_SetGuestXGetVisualInfo> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
 template<>

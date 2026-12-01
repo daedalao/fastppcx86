@@ -81,6 +81,12 @@ class SyscallHandler;
 class SignalDelegator;
 class ThunkHandler;
 
+// 47-bit canonical user VA ceiling of 4-level x86-64 Linux (128 TiB).
+// Above this boundary sits FEX's internal [2^47, 2^48) 64-bit host allocator
+// arena and, on 52-bit Radix MMU ppc64le kernels, extended high-VA space whose
+// pointers break x86-64 canonicality and NaN-boxing/pointer-tagging runtimes.
+inline constexpr uint64_t X86_64_USER_VA_LIMIT = 0x8000'0000'0000ULL;
+
 // Called by exit_group with a nonzero status, before the process ends. The
 // frontend uses it to report errors it held back while the log destination was
 // unknown (FEXInterpreter's FlushHeldErrorsToStderr).
