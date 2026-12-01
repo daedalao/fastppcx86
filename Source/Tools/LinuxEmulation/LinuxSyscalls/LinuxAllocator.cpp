@@ -444,10 +444,10 @@ void* MemAllocator32Bit::Mmap(void* addr, size_t length, int prot, int flags, in
   // content has to be pread into an anonymous reservation instead.
   const bool OffsetFallback = fd != -1 && !FEXCore::HostPage::IsAligned(offset);
 
-  bool Map32Bit = flags & FEX::HLE::X86_64_MAP_32BIT;
+  bool Map32Bit = (flags & FEX::HLE::FEX_MAP_32BIT) != 0;
 
-  // Remove the MAP_32BIT flag if it exists now
-  flags &= ~FEX::HLE::X86_64_MAP_32BIT;
+  // Remove the internal MAP_32BIT flag if it exists now
+  flags &= ~FEX::HLE::FEX_MAP_32BIT;
 
   // FEX_A32_TRACE: stderr trace of every no-hint allocation failure and every
   // EEXIST collision recovery, for diagnosing 32-bit address-space issues.
@@ -926,6 +926,7 @@ uint64_t MemAllocator32Bit::Shmdt(const void* shmaddr) {
 class MemAllocatorPassThrough final : public FEX::HLE::MemAllocator {
 public:
   void* Mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) override {
+    flags &= ~FEX::HLE::FEX_MAP_32BIT;
     uint64_t Result = (uint64_t)::mmap(addr, length, prot, flags, fd, offset);
     if (Result == ~0ULL) {
       return reinterpret_cast<void*>(-errno);

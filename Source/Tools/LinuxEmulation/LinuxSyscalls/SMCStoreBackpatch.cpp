@@ -18,6 +18,7 @@ $end_info$
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/ArchHelpers/PPC64CacheFlush.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -747,11 +748,12 @@ void SetEnabled(bool Enabled) {
     return;
   }
   if (!gFilter) {
-    void* Mem = ::mmap(nullptr, kFilterSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* Mem = FEXCore::Allocator::mmap(nullptr, kFilterSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (Mem == MAP_FAILED) {
       LogMan::Msg::EFmt("SMCStoreBackpatch: failed to allocate the page filter; feature stays off.");
       return;
     }
+    FEXCore::Allocator::VirtualName("FEXMem_Misc", Mem, kFilterSize);
     gFilter = static_cast<uint8_t*>(Mem);
   }
   if (gSelfMemFD.load(std::memory_order_relaxed) < 0) {

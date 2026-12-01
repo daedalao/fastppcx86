@@ -41,13 +41,14 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
     uint32_t offset;
   };
   REGISTER_SYSCALL_IMPL_X32(mmap, [](FEXCore::Core::CpuStateFrame* Frame, const old_mmap_struct* arg) -> uint64_t {
+    const int HostFlags = FEX::HLE::RemapFromX86MmapFlags(static_cast<int>(arg->flags), false);
     uint64_t Emulated {};
-    if (FEX::HLE::Granule::Mmap(Frame->Thread, false, reinterpret_cast<void*>(arg->addr), arg->len, arg->prot, arg->flags, arg->fd,
+    if (FEX::HLE::Granule::Mmap(Frame->Thread, false, reinterpret_cast<void*>(arg->addr), arg->len, arg->prot, HostFlags, arg->fd,
                                 arg->offset, &Emulated)) {
       return Emulated;
     }
     return reinterpret_cast<uint64_t>(FEX::HLE::_SyscallHandler->GuestMmap(false, Frame->Thread, reinterpret_cast<void*>(arg->addr),
-                                                                           arg->len, arg->prot, arg->flags, arg->fd, arg->offset));
+                                                                           arg->len, arg->prot, HostFlags, arg->fd, arg->offset));
   });
 
   REGISTER_SYSCALL_IMPL_X32(
@@ -55,12 +56,13 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
       // GUEST: the 4096 is the mmap2 ABI's offset unit and stays. Computed once so
       // the granule layer and the normal path agree on the offset asked for.
       const uint64_t Offset = (uint64_t)pgoffset * FEXCore::Utils::FEX_GUEST_PAGE_SIZE;
+      const int HostFlags = FEX::HLE::RemapFromX86MmapFlags(flags, false);
       uint64_t Emulated {};
-      if (FEX::HLE::Granule::Mmap(Frame->Thread, false, reinterpret_cast<void*>(addr), length, prot, flags, fd, Offset, &Emulated)) {
+      if (FEX::HLE::Granule::Mmap(Frame->Thread, false, reinterpret_cast<void*>(addr), length, prot, HostFlags, fd, Offset, &Emulated)) {
         return Emulated;
       }
       return reinterpret_cast<uint64_t>(
-        FEX::HLE::_SyscallHandler->GuestMmap(false, Frame->Thread, reinterpret_cast<void*>(addr), length, prot, flags, fd, Offset));
+        FEX::HLE::_SyscallHandler->GuestMmap(false, Frame->Thread, reinterpret_cast<void*>(addr), length, prot, HostFlags, fd, Offset));
     });
 
   REGISTER_SYSCALL_IMPL_X32(munmap, [](FEXCore::Core::CpuStateFrame* Frame, void* addr, size_t length) -> uint64_t {
@@ -89,7 +91,18 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
     });
 
   REGISTER_SYSCALL_IMPL_X32(mlockall, [](FEXCore::Core::CpuStateFrame* Frame, int flags) -> uint64_t {
-    uint64_t Result = ::syscall(SYSCALL_DEF(mlock2), reinterpret_cast<void*>(0x1'0000), 0x1'0000'0000ULL - 0x1'0000, flags);
+    constexpr int X86_MCL_CURRENT = 1;
+    constexpr int X86_MCL_FUTURE  = 2;
+    constexpr int X86_MCL_ONFAULT = 4;
+    if (flags == 0 || (flags & ~(X86_MCL_CURRENT | X86_MCL_FUTURE | X86_MCL_ONFAULT)) != 0 ||
+        flags == X86_MCL_ONFAULT) {
+      return -EINVAL;
+    }
+    if (!(flags & X86_MCL_CURRENT)) {
+      return 0;
+    }
+    const int mlock2_flags = (flags & X86_MCL_ONFAULT) ? 1 /* MLOCK_ONFAULT */ : 0;
+    uint64_t Result = ::syscall(SYSCALL_DEF(mlock2), reinterpret_cast<void*>(0x1'0000), 0x1'0000'0000ULL - 0x1'0000, mlock2_flags);
     SYSCALL_ERRNO();
   });
 

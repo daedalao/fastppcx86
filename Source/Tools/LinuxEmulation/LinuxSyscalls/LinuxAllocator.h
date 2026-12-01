@@ -8,6 +8,10 @@
 
 namespace FEX::HLE {
 constexpr uint32_t X86_64_MAP_32BIT = 0x40;
+// Internal-only flag bit representing guest X86_64_MAP_32BIT after syscall-entry
+// flag remapping. Kept disjoint from 0x40 because 0x40 is MAP_NORESERVE on
+// ppc64le; bit 24 is unused by Linux MAP_* flags (MAP_HUGE_SHIFT is 26).
+constexpr int FEX_MAP_32BIT = 0x01000000;
 
 class MemAllocator {
 public:

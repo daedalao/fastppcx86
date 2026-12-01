@@ -49,6 +49,10 @@ namespace {
   constexpr int FEX_MREMAP_FIXED = 2;
   constexpr int FEX_MREMAP_DONTUNMAP = 4;
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
   bool HostAligned(uint64_t Value) {
     return FEXCore::HostPage::IsAligned(Value);
   }
@@ -77,6 +81,18 @@ namespace {
       return FEX::HLE::_SyscallHandler;
     }
   };
+
+  // Is this guest page something the guest currently owns? The granule table is
+  // authoritative once FEX has subdivided the granule; VMATracking answers for
+  // everything else.
+  // - VMATracking::Mutex must be held.
+  bool GuestPageLive(const FEX::HLE::VMATracking::VMATracking& Tracking, uint64_t Page) {
+    const auto* Entry = Tracking.Granules.Find(GranuleTable::GranuleOf(Page));
+    if (Entry) {
+      return (Entry->NibbleAt(GranuleTable::IndexOf(Page)) & GranuleTable::PageLive) != 0;
+    }
+    return Tracking.FindVMAEntry(Page) != Tracking.VMAs.end();
+  }
 
   // Is any guest page of [GranuleBase, GranuleBase+HostSize) outside
   // [ExcludeBase, ExcludeEnd) something the guest still owns? Consults the
@@ -424,8 +440,12 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   uint64_t GuestEnd = GuestBase + Size;
   const bool Anonymous = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
 
-  if (!(flags & MAP_FIXED)) {
-    if (!Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT)) {
+  const bool FixedNoReplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+  const bool FixedReplace = (flags & MAP_FIXED) != 0 && !FixedNoReplace;
+  const bool FixedAny = FixedReplace || FixedNoReplace;
+
+  if (!FixedAny) {
+    if (!Is64Bit || (flags & FEX::HLE::FEX_MAP_32BIT)) {
       // MemAllocator32Bit allocates host-aligned ranges inside < 4 GiB and
       // already handles non-64K file offsets via OffsetFallback (pread).
       // Falling through to ::mmap(nullptr, ...) below would return a 64-bit
@@ -443,8 +463,10 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
     // Whole granules, representable offset: the normal path handles it, with
     // all of its SMC, HWTSO and code-cache bookkeeping intact. MAP_FIXED replaces
     // whatever was there, so the table's entries for these granules (if any)
-    // are stale from this point; see Munmap for what stale nibbles cost.
-    {
+    // are stale from this point; for MAP_FIXED_NOREPLACE, GuestMmap forgets
+    // only after the kernel mmap succeeds so a failing EEXIST probe never
+    // discards live granule state.
+    if (FixedReplace) {
       auto* Hndl = Handler::Get();
       auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
       auto& Tracking = Hndl->VMATracking;
@@ -458,14 +480,16 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   } else if (!(GuestBase & ~GuestPageMask)) {
     // Fall through to the emulation below.
   } else {
-    // MAP_FIXED at a non-4K-aligned address is EINVAL on any kernel.
+    // MAP_FIXED / MAP_FIXED_NOREPLACE at a non-4K-aligned address is EINVAL on any kernel.
     *Result = static_cast<uint64_t>(-EINVAL);
     return true;
   }
 
+  flags &= ~FEX::HLE::FEX_MAP_32BIT;
+
   const bool SharedRequest = (flags & MAP_SHARED) || (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE;
   if (const uint64_t HostSize = FEXCore::HostPage::Size();
-      SharedRequest && (flags & MAP_FIXED) && HostAligned(GuestBase) && (Anonymous || HostAligned(static_cast<uint64_t>(offset))) &&
+      SharedRequest && FixedAny && HostAligned(GuestBase) && (Anonymous || HostAligned(static_cast<uint64_t>(offset))) &&
       GuestEnd - GuestBase < HostSize) {
     // A shared mapping whose ONLY sub-granule dimension is its length, at a
     // host-aligned address and file offset: wine's KUSER_SHARED_DATA page
@@ -480,9 +504,21 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
     {
       auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
       auto& Tracking = Hndl->VMATracking;
+      if (FixedNoReplace) {
+        for (uint64_t Page = GuestBase; Page < GuestEnd; Page += GuestPageSize) {
+          if (GuestPageLive(Tracking, Page)) {
+            *Result = static_cast<uint64_t>(-EEXIST);
+            return true;
+          }
+        }
+      }
       for (uint64_t Page = GuestEnd; Page < GuestBase + HostSize; Page += GuestPageSize) {
-        // A PROT_NONE reservation in the tail does not block: wine maps its
-        // shared pages INTO its own reserved address space, and at the
+        if (FixedNoReplace && GuestPageLive(Tracking, Page)) {
+          TailFree = false;
+          break;
+        }
+        // A PROT_NONE reservation in the tail does not block MAP_FIXED: wine
+        // maps its shared pages INTO its own reserved address space, and at the
         // permissive tier a reservation is tracked, not enforced.
         auto It = Tracking.FindVMAEntry(Page);
         const bool LiveVMA = It != Tracking.VMAs.end() && (It->second.Prot.Readable || It->second.Prot.Writable || It->second.Prot.Executable);
@@ -494,25 +530,21 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
           break;
         }
       }
-      if (TailFree) {
-        for (uint64_t G = GuestBase; G < GuestBase + HostSize; G += HostSize) {
-          Tracking.Granules.Forget(G);
-        }
-      }
     }
     if (TailFree) {
-      if (HostOwnedRanges::Overlaps(GuestBase, HostSize)) {
+      if (FixedReplace && HostOwnedRanges::Overlaps(GuestBase, HostSize)) {
         HostOwnedRanges::ReportRefusal("mmap", GuestBase, HostSize);
         *Result = static_cast<uint64_t>(-ENOMEM);
         return true;
       }
       if (GuestBase < 0x1'0000'0000ULL) {
         if (auto* Alloc = Hndl->Get32BitAllocator(); Alloc && Alloc->OverlapsHostRange(GuestBase, Size)) {
-          *Result = static_cast<uint64_t>(-ENOMEM);
+          *Result = static_cast<uint64_t>(FixedNoReplace ? -EEXIST : -ENOMEM);
           return true;
         }
       }
-      void* M = ::mmap(reinterpret_cast<void*>(GuestBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(prot), flags, fd, offset);
+      const int SharedFlags = FixedNoReplace ? ((flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE) : ((flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED);
+      void* M = ::mmap(reinterpret_cast<void*>(GuestBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(prot), SharedFlags, fd, offset);
       if (M == MAP_FAILED) {
         *Result = static_cast<uint64_t>(-errno);
         return true;
@@ -521,6 +553,9 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
       std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
       {
         auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
+        for (uint64_t G = GuestBase; G < GuestBase + HostSize; G += HostSize) {
+          Hndl->VMATracking.Granules.Forget(G);
+        }
         if (GuestBase < 0x1'0000'0000ULL) {
           if (auto* Alloc = Hndl->Get32BitAllocator()) {
             Alloc->NoteRangeMapped(GuestBase, GuestEnd - GuestBase, prot);
@@ -566,7 +601,7 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   auto* Hndl = Handler::Get();
   const uint64_t HostSize = FEXCore::HostPage::Size();
 
-  if (!(flags & MAP_FIXED)) {
+  if (!FixedAny) {
     // The guest let the kernel choose, and the only reason we are here is a file
     // offset the host cannot take. Reserve a granule-rounded private anonymous
     // span first and then treat the request as fixed at the address we got: the
@@ -584,6 +619,10 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
 
   const uint64_t GranuleStart = FEXCore::HostPage::AlignDown(GuestBase);
   const uint64_t GranuleEnd = FEXCore::HostPage::AlignUp(GuestEnd);
+  if (GuestEnd < GuestBase || GranuleEnd < GranuleStart) {
+    *Result = static_cast<uint64_t>(-ENOMEM);
+    return true;
+  }
 
   std::optional<FEX::HLE::SyscallHandler::LateApplyExtendedVolatileMetadata> LateMetadata;
   std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
@@ -594,12 +633,48 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
 
     if (GuestBase < 0x1'0000'0000ULL) {
       if (auto* Alloc = Hndl->Get32BitAllocator(); Alloc && Alloc->OverlapsHostRange(GuestBase, Size)) {
-        *Result = static_cast<uint64_t>(-ENOMEM);
+        *Result = static_cast<uint64_t>(FixedNoReplace ? -EEXIST : -ENOMEM);
         return true;
       }
     }
 
-    if (!(flags & MAP_FIXED)) {
+    if (FixedNoReplace) {
+      // 1. Refuse with EEXIST if any 4K guest page in [GuestBase, GuestEnd) is
+      //    already mapped by the guest (including PROT_NONE reservations).
+      for (uint64_t Page = GuestBase; Page < GuestEnd; Page += GuestPageSize) {
+        if (GuestPageLive(Tracking, Page)) {
+          *Result = static_cast<uint64_t>(-EEXIST);
+          return true;
+        }
+      }
+      // 2. For every granule in [GranuleStart, GranuleEnd) that the guest does
+      //    not already own a sibling in, atomically probe/claim it on the host
+      //    with MAP_FIXED_NOREPLACE so untracked host mappings (FEX PIE, ld.so,
+      //    JIT code buffers, rpmalloc arenas, thread stacks) report EEXIST
+      //    instead of being overwritten by MAP_FIXED below.
+      fextl::vector<uint64_t> PreclaimedGranules;
+      for (uint64_t G = GranuleStart; G < GranuleEnd; G += HostSize) {
+        if (Tracking.Granules.Find(G) != nullptr || HasLiveSiblings(Tracking, G, GuestBase, GuestEnd)) {
+          continue;
+        }
+        void* Claimed = ::mmap(reinterpret_cast<void*>(G), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(PROT_READ | PROT_WRITE),
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (Claimed == MAP_FAILED) {
+          const int Err = errno;
+          for (uint64_t PrevG : PreclaimedGranules) {
+            ::munmap(reinterpret_cast<void*>(PrevG), HostSize);
+          }
+          *Result = static_cast<uint64_t>(-Err);
+          return true;
+        }
+        PreclaimedGranules.push_back(G);
+      }
+      for (uint64_t G : PreclaimedGranules) {
+        auto& E = Tracking.Granules.FindOrCreate(G);
+        E.FEXBacked = true;
+        E.HostProt = PROT_READ | PROT_WRITE;
+      }
+    } else if (!FixedAny) {
       // Everything the reservation covers is ours now; record it so the loop
       // below does not try to preserve siblings that do not exist.
       for (uint64_t G = GranuleStart; G < GranuleEnd; G += HostSize) {
@@ -618,7 +693,7 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
       if (WholeGranule && (Anonymous || HostAligned(static_cast<uint64_t>(FileOffset)))) {
         // Representable on its own: let the kernel do it directly, exactly as
         // the normal path would have.
-        if (HostOwnedRanges::Overlaps(G, HostSize)) {
+        if (FixedReplace && HostOwnedRanges::Overlaps(G, HostSize)) {
           HostOwnedRanges::ReportRefusal("mmap", G, HostSize);
           *Result = static_cast<uint64_t>(-ENOMEM);
           return true;
@@ -629,9 +704,10 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
         // an ordering hole and revokes hardware TSO below, outside the
         // VMATracking scope. The anonymous mmaps on this path cannot refuse.
         const int HostProt = FEX::HLE::HardwareTSO::ApplyGuestProt(prot);
-        void* M = ::mmap(reinterpret_cast<void*>(G), HostSize, HostProt, flags | MAP_FIXED, Anonymous ? -1 : fd, FileOffset);
+        const int FixedFlags = (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED;
+        void* M = ::mmap(reinterpret_cast<void*>(G), HostSize, HostProt, FixedFlags, Anonymous ? -1 : fd, FileOffset);
         if (M == MAP_FAILED && HostProt != prot) {
-          M = ::mmap(reinterpret_cast<void*>(G), HostSize, prot, flags | MAP_FIXED, Anonymous ? -1 : fd, FileOffset);
+          M = ::mmap(reinterpret_cast<void*>(G), HostSize, prot, FixedFlags, Anonymous ? -1 : fd, FileOffset);
           if (M != MAP_FAILED) {
             RevokeHWTSO |= FEX::HLE::HardwareTSO::OnRangeRefusedSAO("mmap", M, HostSize, Anonymous ? -1 : fd);
           }
@@ -689,8 +765,11 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
           }
         }
       }
-      const int64_t Prepared = MakeGranuleFEXBacked(Tracking, G, SubBase, SubEnd);
+      int64_t Prepared = MakeGranuleFEXBacked(Tracking, G, SubBase, SubEnd);
       if (Prepared < 0) {
+        if (FixedNoReplace && Prepared == -ENOMEM && HostOwnedRanges::Overlaps(G, HostSize)) {
+          Prepared = -EEXIST;
+        }
         LogMan::Msg::EFmt("64K granule emulation: sub-granule mmap refused ({}): [{:#x}, {:#x}) flags={:#x} prot={:#x} fd={} offset={:#x} in granule {:#x}",
                           -Prepared, SubBase, SubEnd, flags, prot, fd, static_cast<uint64_t>(FileOffset), G);
         *Result = static_cast<uint64_t>(Prepared);
@@ -1024,18 +1103,6 @@ bool Mremap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* old_
 
 namespace {
   std::atomic<bool> LoggedMadviseSkip {false};
-
-  // Is this guest page something the guest currently owns? The granule table is
-  // authoritative once FEX has subdivided the granule; VMATracking answers for
-  // everything else.
-  // - VMATracking::Mutex must be held.
-  bool GuestPageLive(const FEX::HLE::VMATracking::VMATracking& Tracking, uint64_t Page) {
-    const auto* Entry = Tracking.Granules.Find(GranuleTable::GranuleOf(Page));
-    if (Entry) {
-      return (Entry->NibbleAt(GranuleTable::IndexOf(Page)) & GranuleTable::PageLive) != 0;
-    }
-    return Tracking.FindVMAEntry(Page) != Tracking.VMAs.end();
-  }
 } // namespace
 
 bool Mincore(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length, uint8_t* vec, uint64_t* Result) {

@@ -30,6 +30,7 @@ public:
   Create(FEXCore::Context::ContextImpl* CTX);
 
   explicit PPC64Dispatcher(FEXCore::Context::ContextImpl* CTX);
+  ~PPC64Dispatcher();
 
   void InitThreadPointers(FEXCore::Core::InternalThreadState* Thread);
 

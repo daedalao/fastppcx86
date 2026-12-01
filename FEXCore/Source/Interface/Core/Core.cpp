@@ -1004,7 +1004,7 @@ ContextImpl::CreateThread(uint64_t InitialRIP, uint64_t StackPointer, const FEXC
   // thread state that only worked on a 4K kernel.
   {
     const size_t PageSize = FEXCore::HostPage::Size();
-    void* FaultPage = ::mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* FaultPage = FEXCore::Allocator::mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (FaultPage == MAP_FAILED) {
       ERROR_AND_DIE_FMT("Failed to allocate the interrupt fault page for a new thread");
     }
@@ -1051,7 +1051,7 @@ void ContextImpl::ReleaseDeadThreadResources(FEXCore::Core::InternalThreadState*
     const size_t PageSize = FEXCore::HostPage::Size();
     FEXCore::Allocator::VirtualProtect(FaultPage, PageSize, Allocator::ProtectOptions::Read | Allocator::ProtectOptions::Write);
     Thread->CurrentFrame->InterruptFaultPagePtr = nullptr;
-    ::munmap(FaultPage, PageSize);
+    FEXCore::Allocator::munmap(FaultPage, PageSize);
   }
 }
 

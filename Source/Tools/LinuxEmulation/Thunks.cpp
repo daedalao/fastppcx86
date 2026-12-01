@@ -15,6 +15,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/ArchHelpers/PPC64CacheFlush.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/CompilerDefs.h>
@@ -477,11 +478,13 @@ MakeHostTrampolineForGuestFunction(void* HostPacker, uintptr_t GuestTarget, uint
       Alloc->ReserveHostRange(reinterpret_cast<uintptr_t>(Result), ThunkHandler->HostTrampolineInstanceDataAvailable);
       ThunkHandler->HostTrampolineInstanceDataPtr = static_cast<uint8_t*>(Result);
     } else {
-      ThunkHandler->HostTrampolineInstanceDataPtr = (uint8_t*)mmap(0, ThunkHandler->HostTrampolineInstanceDataAvailable,
-                                                                   PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      ThunkHandler->HostTrampolineInstanceDataPtr = static_cast<uint8_t*>(FEXCore::Allocator::mmap(
+        nullptr, ThunkHandler->HostTrampolineInstanceDataAvailable, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
       if (ThunkHandler->HostTrampolineInstanceDataPtr == MAP_FAILED) {
         ERROR_AND_DIE_FMT("Failed to mmap HostTrampolineInstanceDataPtr");
       }
+      FEXCore::Allocator::VirtualName("FEXMem_Misc", ThunkHandler->HostTrampolineInstanceDataPtr,
+                                      ThunkHandler->HostTrampolineInstanceDataAvailable);
     }
   }
 

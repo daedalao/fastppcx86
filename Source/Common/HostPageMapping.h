@@ -54,17 +54,20 @@ inline bool RequiresFallback(uint64_t Addr, uint64_t Offset, int Flags, int FD) 
     return false;
   }
 
+  // A non-fixed mapping lets the kernel pick a host-aligned address, so only a
+  // caller-dictated address can be unrepresentable. Check this BEFORE the
+  // MAP_ANONYMOUS early return so sub-granule anonymous MAP_FIXED /
+  // MAP_FIXED_NOREPLACE requests (e.g. Wine try_map_free_area at 4K/16K
+  // alignment) enter granule emulation instead of failing with kernel EINVAL.
+  if ((Flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && !FEXCore::HostPage::IsAligned(Addr)) {
+    return true;
+  }
+
   if ((Flags & MAP_ANONYMOUS) || FD == -1) {
     return false;
   }
 
   if (!FEXCore::HostPage::IsAligned(Offset)) {
-    return true;
-  }
-
-  // A non-fixed mapping lets the kernel pick a host-aligned address, so only a
-  // caller-dictated address can be unrepresentable.
-  if ((Flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && !FEXCore::HostPage::IsAligned(Addr)) {
     return true;
   }
 

@@ -30,14 +30,15 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X64(
     mmap, [](FEXCore::Core::CpuStateFrame* Frame, void* addr, size_t length, int prot, int flags, int fd, off_t offset) -> uint64_t {
+      const int HostFlags = FEX::HLE::RemapFromX86MmapFlags(flags, true);
       // 64K host: a MAP_FIXED the host cannot represent, or an unrepresentable
       // file offset, is emulated here. Returns false on a 4K host and for every
       // request a 64K host can take directly, which is the common case.
       uint64_t Emulated {};
-      if (FEX::HLE::Granule::Mmap(Frame->Thread, true, addr, length, prot, flags, fd, offset, &Emulated)) {
+      if (FEX::HLE::Granule::Mmap(Frame->Thread, true, addr, length, prot, HostFlags, fd, offset, &Emulated)) {
         return Emulated;
       }
-      return (uint64_t)FEX::HLE::_SyscallHandler->GuestMmap(Frame->Thread, addr, length, prot, flags, fd, offset);
+      return (uint64_t)FEX::HLE::_SyscallHandler->GuestMmap(Frame->Thread, addr, length, prot, HostFlags, fd, offset);
     });
 
   REGISTER_SYSCALL_IMPL_X64(munmap, [](FEXCore::Core::CpuStateFrame* Frame, void* addr, size_t length) -> uint64_t {
@@ -63,6 +64,11 @@ void RegisterMemory(FEX::HLE::SyscallHandler* Handler) {
       return Emulated;
     }
     return FEX::HLE::_SyscallHandler->GuestMprotect(Frame->Thread, addr, len, prot);
+  });
+
+  REGISTER_SYSCALL_IMPL_X64(mlockall, [](FEXCore::Core::CpuStateFrame* Frame, int flags) -> uint64_t {
+    uint64_t Result = ::mlockall(FEX::HLE::RemapFromX86MlockallFlags(flags));
+    SYSCALL_ERRNO();
   });
 
   REGISTER_SYSCALL_IMPL_X64(shmat, ([](FEXCore::Core::CpuStateFrame* Frame, int shmid, const void* shmaddr, int shmflg) -> uint64_t {

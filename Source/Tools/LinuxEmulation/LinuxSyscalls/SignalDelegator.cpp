@@ -1818,11 +1818,47 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
                                                "terminating with the default disposition. FEX_HOSTFAULTTOGUEST=1 delivers it instead.");
       ::write(STDERR_FILENO, Buf, N > 0 ? static_cast<size_t>(N) : 0);
       {
-        void* Frames[48];
-        const int Count = ::backtrace(Frames, 48);
-        static const char Hdr[] = "FEX: host backtrace (this handler first, the faulting frame follows the kernel sigtramp):\n";
+        // Walk the faulting thread's PPC64 ELFv2 backchain via process_vm_readv
+        // instead of ::backtrace() / _Unwind_Backtrace: the JIT dispatcher and
+        // code buffers carry no .eh_frame, so libgcc's unwinder can fault
+        // recursively on a bogus frame pointer (and ::backtrace is not
+        // async-signal-safe). process_vm_readv validates every read in the
+        // kernel and returns EFAULT instead of raising SIGSEGV.
+        static const char Hdr[] = "FEX: host backtrace (faulting ucontext first, ELFv2 backchain via process_vm_readv):\n";
         ::write(STDERR_FILENO, Hdr, sizeof(Hdr) - 1);
-        ::backtrace_symbols_fd(Frames, Count, STDERR_FILENO);
+        char Line[160];
+        int Len = ::snprintf(Line, sizeof(Line), "  #00 nip=0x%lx lr=0x%lx sp=0x%lx\n",
+                             (unsigned long)HostPC,
+                             (unsigned long)_context->uc_mcontext.regs->link,
+                             (unsigned long)_context->uc_mcontext.regs->gpr[1]);
+        if (Len > 0) {
+          ::write(STDERR_FILENO, Line, static_cast<size_t>(Len) < sizeof(Line) ? static_cast<size_t>(Len) : sizeof(Line) - 1);
+        }
+        const pid_t SelfPid = ::getpid();
+        uint64_t Sp = _context->uc_mcontext.regs->gpr[1];
+        for (int Depth = 1; Depth < 48 && Sp != 0 && (Sp & 0xfULL) == 0; ++Depth) {
+          uint64_t BackChain = 0;
+          iovec Local {&BackChain, sizeof(BackChain)};
+          iovec Remote {reinterpret_cast<void*>(Sp), sizeof(BackChain)};
+          if (::process_vm_readv(SelfPid, &Local, 1, &Remote, 1, 0) != static_cast<ssize_t>(sizeof(BackChain))) {
+            break;
+          }
+          if (BackChain <= Sp || (BackChain & 0xfULL) != 0 || (BackChain - Sp) > (16ULL << 20)) {
+            break;
+          }
+          uint64_t SavedLR = 0;
+          iovec LocalLR {&SavedLR, sizeof(SavedLR)};
+          iovec RemoteLR {reinterpret_cast<void*>(BackChain + 16), sizeof(SavedLR)};
+          if (::process_vm_readv(SelfPid, &LocalLR, 1, &RemoteLR, 1, 0) != static_cast<ssize_t>(sizeof(SavedLR))) {
+            break;
+          }
+          Len = ::snprintf(Line, sizeof(Line), "  #%02d lr=0x%lx caller_sp=0x%lx\n",
+                           Depth, (unsigned long)SavedLR, (unsigned long)BackChain);
+          if (Len > 0) {
+            ::write(STDERR_FILENO, Line, static_cast<size_t>(Len) < sizeof(Line) ? static_cast<size_t>(Len) : sizeof(Line) - 1);
+          }
+          Sp = BackChain;
+        }
       }
       if (FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->VMATracking.Mutex.WriteHeldBySelfDiag()) {
         FEX::HLE::_SyscallHandler->VMATracking.Mutex.ReportAcquirerDiag();

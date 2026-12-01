@@ -56,9 +56,9 @@ void* GetInternalPlacementHint(size_t Size) {
 #ifdef _WIN32
   return nullptr;
 #else
-  // Page-align and leave a page of slack so an oversized mapping doesn't force
-  // the kernel to ignore the hint entirely.
-  constexpr size_t PageSize = 4096;
+  // Align to 64 KiB (covering both 4K and 64K host kernels) and leave a page of
+  // slack so consecutive hints never share a 64K host page and collide.
+  constexpr size_t PageSize = 65536;
   const size_t Reserve = ((Size + PageSize - 1) & ~(PageSize - 1)) + PageSize;
   if (Reserve >= INTERNAL_ARENA_SIZE) {
     // Absurdly large; let the kernel choose.

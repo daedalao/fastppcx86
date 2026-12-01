@@ -2204,10 +2204,11 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
     //       us to be more optimal by using GuardSignalDeferringSection instead
     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
 
-    bool Map32Bit = !Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT);
+    bool Map32Bit = !Is64Bit || (flags & FEX::HLE::FEX_MAP_32BIT);
+    const int KernelFlags = flags & ~FEX::HLE::FEX_MAP_32BIT;
     if (Map32Bit) {
       Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, HostProt, flags, fd, offset);
-      if (FEX::HLE::HasSyscallError(Result) && HostProt != prot) {
+      if (FEX::HLE::HasSyscallError(Result) && HostProt != prot && Result != static_cast<uint64_t>(-EEXIST)) {
         Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, prot, flags, fd, offset);
         if (!FEX::HLE::HasSyscallError(Result)) {
           RevokeHWTSO = HardwareTSO::OnRangeRefusedSAO("mmap", reinterpret_cast<void*>(Result), Size, fd);
@@ -2232,16 +2233,17 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       // letting it through preserves both the exact errno its callers test for
       // and the right answer in the one case this table cannot see -- a host
       // range released after the snapshot that is genuinely free again.
-      if ((flags & MAP_FIXED) && HostOwnedRanges::Overlaps(reinterpret_cast<uint64_t>(addr), Size)) {
+      if ((KernelFlags & MAP_FIXED) && !(KernelFlags & MAP_FIXED_NOREPLACE) &&
+          HostOwnedRanges::Overlaps(reinterpret_cast<uint64_t>(addr), Size)) {
         HostOwnedRanges::ReportRefusal("mmap", reinterpret_cast<uint64_t>(addr), Size);
         return reinterpret_cast<void*>(-ENOMEM);
       }
-      Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, HostProt, flags, fd, offset));
-      if (Result == ~0ULL && HostProt != prot) {
+      Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, HostProt, KernelFlags, fd, offset));
+      if (Result == ~0ULL && HostProt != prot && errno != EEXIST) {
         // See the HWTSO comment above: retry exactly as the guest asked; a
         // success here is an ordering hole and must be loud, and on ordinary
         // memory it revokes hardware TSO before this syscall returns.
-        Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, prot, flags, fd, offset));
+        Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, prot, KernelFlags, fd, offset));
         if (Result != ~0ULL) {
           RevokeHWTSO = HardwareTSO::OnRangeRefusedSAO("mmap", reinterpret_cast<void*>(Result), Size, fd);
         }
@@ -2251,8 +2253,13 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       }
     }
 
-    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+    if (KernelFlags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
       FEX::HostPageMapping::ForgetFallbackRange(Result, Size);
+      if (!VMATracking.Granules.Empty() && FEXCore::HostPage::IsAligned(Result) && FEXCore::HostPage::IsAligned(Size)) {
+        for (uint64_t G = Result; G < Result + Size; G += FEXCore::HostPage::Size()) {
+          VMATracking.Granules.Forget(G);
+        }
+      }
     }
 
     // FEX_THP=guest (off by default): the one place every guest mmap of either

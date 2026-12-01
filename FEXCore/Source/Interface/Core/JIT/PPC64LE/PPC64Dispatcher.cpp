@@ -31,6 +31,7 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/ArchHelpers/PPC64CacheFlush.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -97,11 +98,14 @@ PPC64Dispatcher::Create(FEXCore::Context::ContextImpl* CTX) {
 
 PPC64Dispatcher::PPC64Dispatcher(FEXCore::Context::ContextImpl* CTX)
   : PPC64EmitterBase(CTX, nullptr, 0), CTX(CTX) {
-  // Allocate an executable code buffer for the dispatcher
-  void* Mem = mmap(nullptr, DISPATCHER_CODE_SIZE,
-                   PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  // Allocate an executable code buffer for the dispatcher via FEX's internal
+  // allocator so 32-bit guests never get a <4 GiB dispatcher mapping that guest
+  // munmap/MAP_FIXED can clobber.
+  void* Mem = FEXCore::Allocator::mmap(nullptr, DISPATCHER_CODE_SIZE,
+                                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   LOGMAN_THROW_A_FMT(Mem != MAP_FAILED, "Failed to allocate dispatcher code buffer");
+  FEXCore::Allocator::VirtualName("FEXMem_Misc", Mem, DISPATCHER_CODE_SIZE);
 
   SetBuffer(static_cast<uint8_t*>(Mem), DISPATCHER_CODE_SIZE);
   EmitDispatcher();
@@ -117,6 +121,13 @@ PPC64Dispatcher::PPC64Dispatcher(FEXCore::Context::ContextImpl* CTX)
 
   // Make the buffer read-only+executable after generation
   mprotect(Mem, DISPATCHER_CODE_SIZE, PROT_READ | PROT_EXEC);
+}
+
+PPC64Dispatcher::~PPC64Dispatcher() {
+  if (DispatcherBegin) {
+    FEXCore::Allocator::munmap(reinterpret_cast<void*>(DispatcherBegin), DISPATCHER_CODE_SIZE);
+    DispatcherBegin = 0;
+  }
 }
 
 void PPC64Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) {
