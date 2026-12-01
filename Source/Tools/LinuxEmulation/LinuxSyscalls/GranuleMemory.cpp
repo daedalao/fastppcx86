@@ -490,18 +490,24 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   const bool SharedRequest = (flags & MAP_SHARED) || (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE;
   if (const uint64_t HostSize = FEXCore::HostPage::Size();
       SharedRequest && FixedAny && HostAligned(GuestBase) && (Anonymous || HostAligned(static_cast<uint64_t>(offset))) &&
-      GuestEnd - GuestBase < HostSize) {
+      !HostAligned(GuestEnd) && GuestEnd > GuestBase) {
     // A shared mapping whose ONLY sub-granule dimension is its length, at a
     // host-aligned address and file offset: wine's KUSER_SHARED_DATA page
-    // (MAP_SHARED, 4K, fixed at 0x7ffe0000, offset 0) is the production case
-    // and the first thing wine does under full emulation. Mapping the whole
-    // granule from the same offset is exact for every byte the guest asked
-    // for; the tail past the file's end SIGBUSes if touched, which the guest
-    // never does, and a shorter file is a legal mmap. Only when the rest of
-    // the granule holds nothing the guest already owns.
+    // (MAP_SHARED, 4K, fixed at 0x7ffe0000, offset 0) as well as multi-granule
+    // Windows CreateFileMapping / MapViewOfFile sections whose size is a 4K
+    // multiple rather than a 64K multiple (e.g. Chromium DiskCache index
+    // 0x41000, Mojo/SharedBitmap 0x401000, GPU command buffers 0x543000).
+    // Windows section views always arrive 64K-aligned in both base and offset
+    // (dwAllocationGranularity == 64K). Mapping [GuestBase, GranuleEnd) from
+    // the same offset is exact for every byte the guest asked for when the
+    // final granule's unused tail [GuestEnd, GranuleEnd) holds no live
+    // non-PROT_NONE guest sibling.
+    const uint64_t GranuleEnd = FEXCore::HostPage::AlignUp(GuestEnd);
+    const uint64_t HostMapSize = GranuleEnd - GuestBase;
+    const uint64_t LastGranule = GranuleEnd - HostSize;
     auto* Hndl = Handler::Get();
-    bool TailFree = true;
-    {
+    bool TailFree = GranuleEnd >= GuestEnd;
+    if (TailFree) {
       auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
       auto& Tracking = Hndl->VMATracking;
       if (FixedNoReplace) {
@@ -512,7 +518,7 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
           }
         }
       }
-      for (uint64_t Page = GuestEnd; Page < GuestBase + HostSize; Page += GuestPageSize) {
+      for (uint64_t Page = GuestEnd; Page < GranuleEnd; Page += GuestPageSize) {
         if (FixedNoReplace && GuestPageLive(Tracking, Page)) {
           TailFree = false;
           break;
@@ -532,8 +538,8 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
       }
     }
     if (TailFree) {
-      if (FixedReplace && HostOwnedRanges::Overlaps(GuestBase, HostSize)) {
-        HostOwnedRanges::ReportRefusal("mmap", GuestBase, HostSize);
+      if (FixedReplace && HostOwnedRanges::Overlaps(GuestBase, HostMapSize)) {
+        HostOwnedRanges::ReportRefusal("mmap", GuestBase, HostMapSize);
         *Result = static_cast<uint64_t>(-ENOMEM);
         return true;
       }
@@ -544,7 +550,16 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
         }
       }
       const int SharedFlags = FixedNoReplace ? ((flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE) : ((flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED);
-      void* M = ::mmap(reinterpret_cast<void*>(GuestBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(prot), SharedFlags, fd, offset);
+      const int HostProt = FEX::HLE::HardwareTSO::ApplyGuestProt(prot);
+      const int MapFd = Anonymous ? -1 : fd;
+      bool SharedRevokeHWTSO = false;
+      void* M = ::mmap(reinterpret_cast<void*>(GuestBase), HostMapSize, HostProt, SharedFlags, MapFd, offset);
+      if (M == MAP_FAILED && HostProt != prot && errno != EEXIST) {
+        M = ::mmap(reinterpret_cast<void*>(GuestBase), HostMapSize, prot, SharedFlags, MapFd, offset);
+        if (M != MAP_FAILED) {
+          SharedRevokeHWTSO = FEX::HLE::HardwareTSO::OnRangeRefusedSAO("mmap", M, HostMapSize, MapFd);
+        }
+      }
       if (M == MAP_FAILED) {
         *Result = static_cast<uint64_t>(-errno);
         return true;
@@ -553,7 +568,7 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
       std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
       {
         auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
-        for (uint64_t G = GuestBase; G < GuestBase + HostSize; G += HostSize) {
+        for (uint64_t G = GuestBase; G < GranuleEnd; G += HostSize) {
           Hndl->VMATracking.Granules.Forget(G);
         }
         if (GuestBase < 0x1'0000'0000ULL) {
@@ -561,10 +576,13 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
             Alloc->NoteRangeMapped(GuestBase, GuestEnd - GuestBase, prot);
           }
         }
-        // VMATracking keeps the guest's own length; the granule is what the
-        // kernel has, recorded as such so a later sub-granule operation in it
-        // does not try to re-back it privately.
-        auto& E = Hndl->VMATracking.Granules.FindOrCreate(GuestBase);
+        LateMetadata = Hndl->TrackMmap(Thread, GuestBase, GuestEnd - GuestBase, prot, flags, fd, offset, CachedSection);
+        // Whole granules in [GuestBase, LastGranule) are completely covered by
+        // VMATracking just like normal passthrough. Only LastGranule is partial:
+        // seed any PROT_NONE tail reservations from VMATracking, then record
+        // SharedFd/SharedOffset and intended protection on [LastGranule, GuestEnd).
+        SeedGranuleFromVMAs(Hndl->VMATracking, LastGranule);
+        auto& E = Hndl->VMATracking.Granules.FindOrCreate(LastGranule);
         E.FEXBacked = false;
         if (E.SharedFd >= 0) {
           ::close(E.SharedFd);
@@ -572,11 +590,13 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
         }
         if (!Anonymous) {
           E.SharedFd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
-          E.SharedOffset = static_cast<uint64_t>(offset);
+          E.SharedOffset = static_cast<uint64_t>(offset) + (LastGranule - GuestBase);
         }
-        Hndl->VMATracking.Granules.SetIntended(GuestBase, GuestEnd - GuestBase, prot);
-        Hndl->VMATracking.Granules.NoteHostProt(GuestBase, prot);
-        LateMetadata = Hndl->TrackMmap(Thread, GuestBase, GuestEnd - GuestBase, prot, flags, fd, offset, CachedSection);
+        Hndl->VMATracking.Granules.SetIntended(LastGranule, GuestEnd - LastGranule, prot);
+        Hndl->VMATracking.Granules.NoteHostProt(LastGranule, prot);
+      }
+      if (SharedRevokeHWTSO) {
+        Hndl->RevokeHardwareTSO(Thread, "mmap", reinterpret_cast<void*>(GuestBase), Size);
       }
       Hndl->InvalidateCodeRangeIfNecessary(Thread, GuestBase, GuestEnd - GuestBase);
       Hndl->FinishTrackedMmap(Thread, std::move(LateMetadata), CachedSection);
