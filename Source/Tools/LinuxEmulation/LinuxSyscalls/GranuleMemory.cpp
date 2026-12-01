@@ -13,6 +13,7 @@ $end_info$
 #include "LinuxSyscalls/GranuleTable.h"
 #include "LinuxSyscalls/HostOwnedRanges.h"
 #include "LinuxSyscalls/LinuxAllocator.h"
+#include "LinuxSyscalls/SMCHostGranule.h"
 #include "LinuxSyscalls/Syscalls.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -171,6 +172,26 @@ namespace {
     return false;
   }
 
+  // Does any VMA overlapping this granule carry file or shared-fd backing?
+  // When false on a granule with live siblings, the kernel VMA backing the
+  // single host page is already MAP_PRIVATE | MAP_ANONYMOUS, so converting it
+  // in place via mprotect avoids both the MAP_FIXED zero-page window and the
+  // CopyGranuleTolerant/memcpy clobber of concurrent stores on sibling pages.
+  // - VMATracking::Mutex must be held.
+  bool GranuleHasFileMapping(const FEX::HLE::VMATracking::VMATracking& Tracking, uint64_t GranuleBase) {
+    if (const auto* Entry = Tracking.Granules.Find(GranuleBase); Entry && Entry->SharedFd >= 0) {
+      return true;
+    }
+    const uint64_t HostSize = FEXCore::HostPage::Size();
+    for (uint64_t Page = GranuleBase; Page < GranuleBase + HostSize; Page += GuestPageSize) {
+      auto VMA = Tracking.FindVMAEntry(Page);
+      if (VMA != Tracking.VMAs.end() && VMA->second.Resource != nullptr) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Make [GranuleBase, GranuleBase+HostSize) a private anonymous mapping that
    * FEX owns, preserving the bytes of every guest page in it except
@@ -250,16 +271,25 @@ namespace {
       return -ENOMEM;
     }
 
+    const uint64_t FillBase = std::max(ReplaceBase, GranuleBase);
+    const uint64_t FillEnd = std::min(ReplaceEnd, GranuleBase + HostSize);
+
     auto* Entry = Tracking.Granules.FindMutable(GranuleBase);
     if (Entry && Entry->FEXBacked) {
       // Already ours. Make sure we can write the new content into it; the union
-      // protection is restored by the caller's RematerialiseIfNeeded.
-      if (!(Entry->HostProt & PROT_WRITE)) {
-        const int Want = FEX::HLE::HardwareTSO::ApplyGuestProt(Entry->HostProt | PROT_READ | PROT_WRITE);
-        if (::mprotect(reinterpret_cast<void*>(GranuleBase), HostSize, Want) != 0) {
+      // protection is restored by the caller's RematerialiseIfNeeded. Always
+      // issue mprotect if SMC tracking has ever armed this granule behind
+      // HostProt's back.
+      if ((Entry->HostProt & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE) ||
+          FEX::HLE::SMCGranule::Table().Known(GranuleBase)) {
+        const int TempProt = (Entry->HostProt | PROT_READ | PROT_WRITE) & (PROT_READ | PROT_WRITE | PROT_EXEC);
+        if (::mprotect(reinterpret_cast<void*>(GranuleBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(TempProt)) != 0) {
           return -errno;
         }
-        Entry->HostProt = static_cast<uint8_t>(Entry->HostProt | PROT_READ | PROT_WRITE);
+        Entry->HostProt = static_cast<uint8_t>(TempProt);
+      }
+      if (FillEnd > FillBase) {
+        std::memset(reinterpret_cast<void*>(FillBase), 0, FillEnd - FillBase);
       }
       return 0;
     }
@@ -273,10 +303,31 @@ namespace {
     }
 
     // Seed the siblings' intended protections before the mapping under them
-    // changes; after the mmap below, VMATracking still describes the guest's
-    // view (which is the point) but the kernel no longer backs it the same way.
+    // changes; after conversion, VMATracking still describes the guest's view
+    // (which is the point) and the granule table carries the union protection.
     if (Preserve) {
       SeedGranuleFromVMAs(Tracking, GranuleBase);
+    }
+
+    if (Preserve && !GranuleHasFileMapping(Tracking, GranuleBase)) {
+      // Every live VMA in this host page is already MAP_PRIVATE | MAP_ANONYMOUS.
+      // Convert in place via mprotect rather than mmap(MAP_FIXED)+memcpy: a
+      // MAP_FIXED replacement transiently zeroes all 16 guest 4K pages and then
+      // overwrites concurrent stores made by sibling threads (seen live in V8
+      // TurboFan / PartitionAlloc freeing 16K Zone segments while worker
+      // threads read and write sibling segments in the same 64K granule).
+      Entry = Tracking.Granules.FindMutable(GranuleBase);
+      const int Current = Entry ? static_cast<int>(Entry->HostProt) : PROT_NONE;
+      const int TempProt = (Current | PROT_READ | PROT_WRITE) & (PROT_READ | PROT_WRITE | PROT_EXEC);
+      if (::mprotect(reinterpret_cast<void*>(GranuleBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(TempProt)) == 0) {
+        if (FillEnd > FillBase) {
+          std::memset(reinterpret_cast<void*>(FillBase), 0, FillEnd - FillBase);
+        }
+        auto& NewEntry = Tracking.Granules.FindOrCreate(GranuleBase);
+        NewEntry.FEXBacked = true;
+        NewEntry.HostProt = static_cast<uint8_t>(TempProt);
+        return 0;
+      }
     }
 
     fextl::vector<uint8_t> Saved;
@@ -310,8 +361,6 @@ namespace {
       // (zeros for anonymous, file content for a file mapping) immediately
       // after, but zero it here so that a caller that fills nothing still gets
       // anonymous-mmap semantics.
-      const uint64_t FillBase = std::max(ReplaceBase, GranuleBase);
-      const uint64_t FillEnd = std::min(ReplaceEnd, GranuleBase + HostSize);
       if (FillEnd > FillBase) {
         std::memset(reinterpret_cast<void*>(FillBase), 0, FillEnd - FillBase);
       }

@@ -15,6 +15,7 @@ constexpr uint32_t PPC_PT_CTR   = 35;  // Count Register
 constexpr uint32_t PPC_PT_LR    = 36;  // Link Register
 constexpr uint32_t PPC_PT_XER   = 37;  // Fixed-Point Exception Register
 constexpr uint32_t PPC_PT_CCR   = 38;  // Condition Register
+constexpr uint32_t PPC_PT_TRAP  = 40;  // Exception vector (0x300 DSI, 0x400 ISI)
 constexpr uint32_t PPC_PT_DSISR = 42;  // Data Storage Interrupt Status Register
 constexpr uint32_t PPC_PT_STATE = 27;  // FEX JIT thread-state pointer (r27)
 
@@ -421,11 +422,24 @@ static inline uint64_t GetPPCVSXLowBankDW1(void* ucontext, uint32_t n) {
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {
-  // DSISR bit 25 (0x02000000) indicates a store-caused fault (write).
-  const uint64_t dsisr = GetMContext(ucontext)->gp_regs[PPC_PT_DSISR];
+  const auto* mctx = GetMContext(ucontext);
+  const uint64_t trap = mctx->gp_regs[PPC_PT_TRAP] & ~0xFULL;
+  const uint64_t dsisr = mctx->gp_regs[PPC_PT_DSISR];
   uint32_t ProtectFlags = FEXCore::X86State::X86_PF_USER;
-  if (dsisr & 0x02000000ULL) {
-    ProtectFlags |= FEXCore::X86State::X86_PF_WRITE;
+  if (trap == 0x400ULL) {
+    ProtectFlags |= FEXCore::X86State::X86_PF_INSTR;
+    if (mctx->gp_regs[PPC_PT_MSR] & 0x08000000ULL) {
+      ProtectFlags |= FEXCore::X86State::X86_PF_PROT;
+    }
+  } else {
+    // DSISR bit 25 (0x02000000) indicates a store-caused fault (write);
+    // DSISR bit 27 (0x08000000) indicates a protection fault.
+    if (dsisr & 0x02000000ULL) {
+      ProtectFlags |= FEXCore::X86State::X86_PF_WRITE;
+    }
+    if (dsisr & 0x08000000ULL) {
+      ProtectFlags |= FEXCore::X86State::X86_PF_PROT;
+    }
   }
   return ProtectFlags;
 }

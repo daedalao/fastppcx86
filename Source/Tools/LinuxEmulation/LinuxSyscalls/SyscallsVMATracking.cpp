@@ -360,7 +360,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       // This will have the original VMA's protection flags.
 
       // Make new VMA with new flags, insert for length of range
-      auto NewOffset = OffsetDiff + CurrentBase;
+      auto NewOffset = OffsetDiff + Top;
       auto NewLength = CurrentTop - Top;
 
       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
@@ -470,6 +470,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
     // Trim end of original mapping
     Current->Length = Base - CurrentBase;
+    VMAEntry* MiddleVMA = Current;
     {
       // Make new VMA with new flags, insert for length of range
       auto NewOffset = OffsetDiff + Base;
@@ -493,6 +494,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       if (Current->Resource) {
         ListInsertAfter(Current, &Iter->second);
       }
+      MiddleVMA = &Iter->second;
     }
 
     if (HasTailData) {
@@ -504,8 +506,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       auto NewLength = CurrentTop - Top;
 
       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
-                                                          .ResourcePrevVMA = Current,
-                                                          .ResourceNextVMA = Current->ResourceNextVMA,
+                                                          .ResourcePrevVMA = MiddleVMA,
+                                                          .ResourceNextVMA = MiddleVMA->ResourceNextVMA,
                                                           .Base = Top,
                                                           .Offset = NewOffset,
                                                           .Length = NewLength,
@@ -519,7 +521,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
       }
 
       if (Current->Resource) {
-        ListInsertAfter(Current, &Iter->second);
+        ListInsertAfter(MiddleVMA, &Iter->second);
       }
     }
   } else {

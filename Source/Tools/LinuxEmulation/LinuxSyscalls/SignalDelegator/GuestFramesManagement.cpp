@@ -93,7 +93,11 @@ static uint32_t ConvertSignalToError(void* ucontext, int Signal, siginfo_t* Host
     if (HostSigInfo->si_code == SEGV_MAPERR || HostSigInfo->si_code == SEGV_ACCERR) {
       // Protection fault
       // Always a user fault for us
-      return ArchHelpers::Context::GetProtectFlags(ucontext);
+      uint32_t Flags = ArchHelpers::Context::GetProtectFlags(ucontext);
+      if (HostSigInfo->si_code == SEGV_ACCERR) {
+        Flags |= FEXCore::X86State::X86_PF_PROT;
+      }
+      return Flags;
     }
     break;
   }

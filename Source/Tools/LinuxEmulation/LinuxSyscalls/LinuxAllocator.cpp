@@ -180,7 +180,7 @@ public:
     const uint64_t End = std::min<uint64_t>(0x1'0000'0000ULL, FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_GUEST_PAGE_SIZE));
     const size_t PagesLength = (End >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT) - PageAddr;
     SetUsedPages(PageAddr, PagesLength);
-    NoteGranuleProt(PageAddr, PagesLength, prot, false);
+    NoteGranuleProt(PageAddr, PagesLength, HardwareTSO::ApplyGuestProt(prot), false);
   }
 
   void NoteRangeUnmapped(uintptr_t Base, size_t Length) override {
@@ -351,10 +351,11 @@ void* MemAllocator32Bit::MmapSubGranule(uintptr_t Addr, size_t Length, int prot,
                                                    FEXCore::AlignUp(CoveredEnd, FEXCore::Utils::FEX_GUEST_PAGE_SIZE) >>
                                                      FEXCore::Utils::FEX_GUEST_PAGE_SHIFT);
 
+    const int HostRWProt = HardwareTSO::ApplyGuestProt(PROT_READ | PROT_WRITE);
     if (!Preserve) {
       // Nothing in this granule needs keeping. Take it fresh, writable, so the
       // fill below can run whatever the guest asked for.
-      void* Ptr = ::mmap(reinterpret_cast<void*>(Granule), HostSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      void* Ptr = ::mmap(reinterpret_cast<void*>(Granule), HostSize, HostRWProt, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
       if (Ptr == MAP_FAILED) {
         return reinterpret_cast<void*>(static_cast<int64_t>(-errno));
       }
@@ -362,7 +363,7 @@ void* MemAllocator32Bit::MmapSubGranule(uintptr_t Addr, size_t Length, int prot,
     } else if ((GranuleUnionProt(GranulePage, 0) & PROT_WRITE) == 0) {
       // Live neighbours, and the granule is not currently writable. Open a
       // window for the fill; the union below puts it back.
-      ::mprotect(reinterpret_cast<void*>(Granule), HostSize, PROT_READ | PROT_WRITE);
+      ::mprotect(reinterpret_cast<void*>(Granule), HostSize, HostRWProt);
     }
 
     if (Anonymous) {
@@ -375,7 +376,7 @@ void* MemAllocator32Bit::MmapSubGranule(uintptr_t Addr, size_t Length, int prot,
       return reinterpret_cast<void*>(static_cast<int64_t>(-errno));
     }
 
-    const int Union = GranuleUnionProt(GranulePage, prot);
+    const int Union = HardwareTSO::ApplyGuestProt(GranuleUnionProt(GranulePage, prot));
     GranuleProt[GranulePage] = Union;
     if (::mprotect(reinterpret_cast<void*>(Granule), HostSize, Union) != 0) {
       return reinterpret_cast<void*>(static_cast<int64_t>(-errno));
@@ -483,7 +484,8 @@ restart: {
       // Reserve the granules anonymously and pread the file into them. The
       // reservation is private to this mapping, so the requested protection can
       // be applied to the whole of it.
-      MappedPtr = ::mmap(Target, HostLength, PROT_READ | PROT_WRITE,
+      const int HostRWProt = HardwareTSO::ApplyGuestProt(PROT_READ | PROT_WRITE);
+      MappedPtr = ::mmap(Target, HostLength, HostRWProt,
                          (flags & ~(MAP_SHARED | MAP_SHARED_VALIDATE | MAP_DENYWRITE)) | MAP_PRIVATE | MAP_ANONYMOUS | FEX_MAP_FIXED_NOREPLACE,
                          -1, 0);
       if (MappedPtr != MAP_FAILED) {
@@ -492,7 +494,7 @@ restart: {
           ::munmap(MappedPtr, HostLength);
           return reinterpret_cast<void*>(static_cast<int64_t>(-Err));
         }
-        if (prot != (PROT_READ | PROT_WRITE) && ::mprotect(MappedPtr, HostLength, prot) != 0) {
+        if (prot != HostRWProt && ::mprotect(MappedPtr, HostLength, prot) != 0) {
           const int Err = errno;
           ::munmap(MappedPtr, HostLength);
           return reinterpret_cast<void*>(static_cast<int64_t>(-Err));

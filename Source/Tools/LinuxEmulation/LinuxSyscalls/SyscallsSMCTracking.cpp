@@ -216,7 +216,13 @@ void SyscallHandler::UnprotectGuestRangeForHostWrite(FEXCore::Core::InternalThre
     (void)FEX::HLE::SMCGranule::Table().NoteFault(Granule, &Demoted);
   }
   TM.InvalidateGuestCodeRange(Thread, Region.Start, Region.Length, [](uintptr_t Start, uintptr_t Length) {
-    if (mprotect(reinterpret_cast<void*>(Start), Length, PROT_READ | PROT_WRITE) != 0) {
+    const int BaseProt = PROT_READ | PROT_WRITE;
+    const int HostProt = HardwareTSO::ApplyGuestProt(BaseProt);
+    int rv = mprotect(reinterpret_cast<void*>(Start), Length, HostProt);
+    if (rv != 0 && HostProt != BaseProt) {
+      rv = mprotect(reinterpret_cast<void*>(Start), Length, BaseProt);
+    }
+    if (rv != 0) {
       ERROR_AND_DIE_FMT("SMC unprotect for a host write: mprotect({:#x}, {:#x}, R+W) failed errno={}", Start, Length, errno);
     }
 #ifdef ARCHITECTURE_ppc64le
@@ -419,7 +425,12 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
       // FEX_SMCGRANULEPOLICY=rearm), which is the soundness rule: never unprotect
       // more than you invalidate or re-arm. SMCHostGranule.h.
       const auto Region = FEX::HLE::SMCGranule::Cover(Start, Length);
-      auto rv = mprotect((void*)Region.Start, Region.Length, PROT_READ | PROT_WRITE);
+      const int BaseProt = PROT_READ | PROT_WRITE;
+      const int HostProt = HardwareTSO::ApplyGuestProt(BaseProt);
+      auto rv = mprotect((void*)Region.Start, Region.Length, HostProt);
+      if (rv != 0 && HostProt != BaseProt) {
+        rv = mprotect((void*)Region.Start, Region.Length, BaseProt);
+      }
       // Hard check (power9 8aed92805): the old release-compiled-out assert let a
       // failed unprotect become a silent re-fault-forever hang.
       //
@@ -1178,7 +1189,11 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
               // 64K (S4c): host-granular, and record which guest pages of each
               // granule this arming actually tracks. Identity on a 4K host.
               const auto MirrorRegion = FEX::HLE::SMCGranule::Cover(MirroredAbsBase, MirroredSize);
-              auto rv = mprotect((void*)MirrorRegion.Start, MirrorRegion.Length, PROT_READ);
+              const int HostReadProt = HardwareTSO::ApplyGuestProt(PROT_READ);
+              auto rv = mprotect((void*)MirrorRegion.Start, MirrorRegion.Length, HostReadProt);
+              if (rv != 0 && HostReadProt != PROT_READ) {
+                rv = mprotect((void*)MirrorRegion.Start, MirrorRegion.Length, PROT_READ);
+              }
 #ifdef ARCHITECTURE_ppc64le
               // Backpatch bookkeeping only when the protect actually took.
               if (rv == 0) {
@@ -1259,11 +1274,17 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
             continue;
           }
           const auto ProtectRegion = FEX::HLE::SMCGranule::Cover(ProtectBase, ProtectSize);
-          int rv = mprotect((void*)ProtectRegion.Start, ProtectRegion.Length, PROT_READ);
+          const int HostReadProt = HardwareTSO::ApplyGuestProt(PROT_READ);
+          int rv = mprotect((void*)ProtectRegion.Start, ProtectRegion.Length, HostReadProt);
+          if (rv != 0 && HostReadProt != PROT_READ) {
+            rv = mprotect((void*)ProtectRegion.Start, ProtectRegion.Length, PROT_READ);
+          }
 #ifdef ARCHITECTURE_ppc64le
           // FEX_SMCSTOREBACKPATCH: this is where a guest page acquires live
           // compiled code and the mtrack write protection that goes with it.
-          FEX::HLE::SMCBackpatch::NotePagesProtected(ProtectRegion.Start, ProtectRegion.Length);
+          if (rv == 0) {
+            FEX::HLE::SMCBackpatch::NotePagesProtected(ProtectRegion.Start, ProtectRegion.Length);
+          }
 #endif
           if (rv == 0) {
             // Only the pages the caller actually asked for are TRACKED; the
@@ -1662,7 +1683,9 @@ void SyscallHandler::DisableSMCDetectionLocked(FEXCore::Core::InternalThreadStat
     // becomes more permissive, never less (design Part 2 section 2's union rule).
     const auto RestoreRegion = FEX::HLE::SMCGranule::Cover(MapBase, Entry.Length);
     const int Prot = (Entry.Prot.Readable ? PROT_READ : 0) | PROT_WRITE | PROT_EXEC;
-    if (mprotect(reinterpret_cast<void*>(RestoreRegion.Start), RestoreRegion.Length, Prot) == 0) {
+    const int HostProt = HardwareTSO::ApplyGuestProt(Prot);
+    if (mprotect(reinterpret_cast<void*>(RestoreRegion.Start), RestoreRegion.Length, HostProt) == 0 ||
+        (HostProt != Prot && mprotect(reinterpret_cast<void*>(RestoreRegion.Start), RestoreRegion.Length, Prot) == 0)) {
       ++Restored;
     } else {
       LogMan::Msg::EFmt("Mono: failed to restore protection on {:#x}-{:#x}: {}", RestoreRegion.Start, RestoreRegion.Start + RestoreRegion.Length,
