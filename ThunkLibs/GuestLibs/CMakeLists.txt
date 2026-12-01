@@ -22,6 +22,12 @@ endif()
 if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # We've been included using ExternalProject_add, so set up the actual thunk libraries to be cross-compiled
   set(CMAKE_CXX_STANDARD 20)
+  # FEX's LinkAddressToFunction passes the target host function pointer into
+  # CallHostFunction via guest %r11 on x86_64. Distro Clang builds that default
+  # -fstack-protector-strong ON emit `movq %fs:0x28, %r11` in the prologue of
+  # 7+ arg functions before the inline-asm register pin, clobbering host_addr
+  # with the stack canary. Disable stack protectors across all guest stubs.
+  add_compile_options(-fno-stack-protector)
 
   # This gets passed in from the main cmake project
   set(DATA_DIRECTORY "" CACHE PATH "Global data directory (override)")
