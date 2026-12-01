@@ -37,6 +37,42 @@ import urllib.request
 
 FORMAT = "1"
 SKIP_MEMBERS = {".PKGINFO", ".INSTALL", ".MTREE", ".BUILDINFO", ".CHANGELOG"}
+# Bare host-identity, DNS, timezone, and mount template stubs shipped by Arch's
+# `filesystem` package. Skipping them in the extracted sysroot (alongside FEX's
+# IsHostOnlyPath routing) ensures guests and container wrappers (pressure-vessel)
+# always see the real host /etc/passwd, /etc/group, /etc/resolv.conf, and /etc/fstab.
+HOST_ETC_STUBS = {
+    "etc/passwd",
+    "etc/group",
+    "etc/shadow",
+    "etc/gshadow",
+    "etc/hosts",
+    "etc/hostname",
+    "etc/resolv.conf",
+    "etc/localtime",
+    "etc/machine-id",
+    "etc/fstab",
+    "etc/subuid",
+    "etc/subgid",
+}
+# Systemd/udev/kernel hooks that target PID 1, root udevd, or host kernel state
+# and therefore cannot run inside a rootless user-namespace guest pacman transaction.
+MASKED_SYSTEMD_HOOKS = (
+    "20-systemd-sysusers.hook",
+    "21-systemd-tmpfiles.hook",
+    "25-systemd-binfmt.hook",
+    "25-systemd-catalog.hook",
+    "25-systemd-hwdb.hook",
+    "25-systemd-sysctl.hook",
+    "30-systemd-daemon-reload-system.hook",
+    "30-systemd-daemon-reload-user.hook",
+    "35-systemd-enqueue-marked.hook",
+    "35-systemd-udev-reload.hook",
+    "35-systemd-update.hook",
+    "36-systemd-modules-load.hook",
+    "60-depmod.hook",
+    "dbus-reload.hook",
+)
 KEYRING_GPG_MEMBER = "usr/share/pacman/keyrings/archlinux.gpg"
 KEYRING_REVOKED_MEMBER = "usr/share/pacman/keyrings/archlinux-revoked"
 
@@ -637,6 +673,8 @@ def extract(pkgs_paths, dest, force):
                 if rel == ".INSTALL":
                     scriptlets.append(pname)
                 continue
+            if rel in HOST_ETC_STUBS:
+                continue
             full = os.path.join(dest, rel)
             ensure_parent(dest, rel, dirmodes)
             if mem.isdir():
@@ -1047,8 +1085,16 @@ def adjust_pacman_conf(dest):
         i = 0
         has_multilib = any(ln.strip() == "[multilib]" for ln in lines)
         has_disable_sandbox = any(ln.strip() == "DisableSandbox" for ln in lines)
+        has_noextract = any(ln.lstrip().startswith("NoExtract") for ln in lines)
+        noextract_globs = " ".join(sorted(HOST_ETC_STUBS))
         while i < len(lines):
             line = lines[i]
+            if line.strip() == "[options]" and not has_noextract:
+                out.append(line)
+                out.append(f"NoExtract = {noextract_globs}")
+                has_noextract = True
+                i += 1
+                continue
             if line.strip() == "#Color":
                 out.append("Color")
                 if not any(ln.strip() == "ILoveCandy" for ln in lines):
@@ -1092,6 +1138,13 @@ def adjust_pacman_conf(dest):
     if not any(ln.strip() == active_line for ln in existing.splitlines()):
         with open(ml, "w") as f:
             f.write("# Configured by fastppcx86 x86_sysroot.py\n" + active_line + "\n\n" + existing)
+
+    hooks_dir = os.path.join(ml_dir, "hooks")
+    os.makedirs(hooks_dir, exist_ok=True)
+    for hook_name in MASKED_SYSTEMD_HOOKS:
+        hook_link = os.path.join(hooks_dir, hook_name)
+        if not os.path.lexists(hook_link):
+            os.symlink("/dev/null", hook_link)
 
 
 # --------------------------------------------------------------------------- publish

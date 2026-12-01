@@ -634,8 +634,15 @@ static bool IsHostOnlyPath(const char* pathname) {
   // /proc, /sys and /dev are kernel filesystems: a RootFS ships empty mount-point
   // directories for them, and opening <rootfs>/proc breaks *at() calls on proc_fd
   // (Chromium/CEF thread_helpers.cc).
+  // Host identity, resolver, timezone, and mount files in /etc must also resolve
+  // to the host (or container /) rather than bare Arch filesystem package stubs:
+  // otherwise pressure-vessel fails getpwuid_r(uid) on uid 1000, non-resolved
+  // hosts lose /etc/resolv.conf DNS, and Steam hides secondary fstab mounts.
   constexpr std::string_view HostOnlyPrefixes[] = {
-    "/tmp"sv, "/var/tmp"sv, "/dev"sv, "/run"sv, "/home"sv, "/proc"sv, "/sys"sv,
+    "/tmp"sv,          "/var/tmp"sv,    "/dev"sv,       "/run"sv,        "/home"sv,        "/proc"sv,
+    "/sys"sv,          "/etc/passwd"sv, "/etc/group"sv, "/etc/shadow"sv, "/etc/gshadow"sv, "/etc/hosts"sv,
+    "/etc/hostname"sv, "/etc/resolv.conf"sv,            "/etc/localtime"sv,                "/etc/machine-id"sv,
+    "/etc/fstab"sv,    "/etc/subuid"sv, "/etc/subgid"sv,
   };
 
   const std::string_view Path {pathname};

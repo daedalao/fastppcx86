@@ -34,6 +34,11 @@ public:
    * No-op for the passthrough allocator, where no such aliasing exists.
    */
   virtual void ReserveHostRange(uintptr_t Base, size_t Length) {}
+  virtual bool OverlapsHostRange(uintptr_t Base, size_t Length) const {
+    return false;
+  }
+  virtual void NoteRangeMapped(uintptr_t Base, size_t Length, int prot) {}
+  virtual void NoteRangeUnmapped(uintptr_t Base, size_t Length) {}
 };
 
 fextl::unique_ptr<FEX::HLE::MemAllocator> Create32BitAllocator();

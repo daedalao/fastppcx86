@@ -481,6 +481,95 @@ std::optional<fextl::string> FindEmulator() {
   return fextl::string {"FEX"};
 }
 
+bool BuildLdconfigCache(const fextl::string& Base) {
+  const auto Emulator = FindEmulator();
+  if (!Emulator) {
+    return false;
+  }
+
+  char RuntimeTemplate[] = "/tmp/fex-ldconfig-XXXXXX";
+  const char* RuntimeDir = ::mkdtemp(RuntimeTemplate);
+  if (!RuntimeDir) {
+    fextl::fmt::print(stderr, "FEXRootFSFetcher: cannot create a temporary runtime directory: {}\n", std::strerror(errno));
+    return false;
+  }
+
+  const fextl::string NoThunksPath = fextl::string {RuntimeDir} + "/no-thunks.json";
+  {
+    std::ofstream NoThunksOut(NoThunksPath.c_str());
+    NoThunksOut << "{\"ThunksDB\":{\"Vulkan\":0,\"GL\":0,\"EGL\":0,\"WaylandClient\":0,\"drm\":0,\"xshmfence\":0,\"asound\":0}}\n";
+  }
+
+  const fextl::string TempCache = fextl::string {RuntimeDir} + "/ld.so.cache";
+  const fextl::string StepLogPath = Opts.Verbose ? fextl::string {} : (fextl::string {RuntimeDir} + "/ldconfig.log");
+  const bool IsTty = ::isatty(STDERR_FILENO) != 0 && !Opts.Verbose;
+
+  fextl::vector<std::pair<fextl::string, fextl::string>> Env {
+    {"XDG_RUNTIME_DIR", RuntimeDir},
+    {"FEX_PORTABLE", "1"},
+    {"FEX_ROOTFS", Base},
+    {"FEX_ROOTFSOVERLAY", "off"},
+    {"FEX_APP_CONFIG", NoThunksPath},
+    {"FEX_SILENTLOG", "1"},
+  };
+  const fextl::vector<fextl::string> Cmd {"unshare", "-r", *Emulator, "/usr/bin/ldconfig", "-X", "-C", TempCache};
+
+  auto CleanupRuntime = [&]() {
+    std::error_code Ec;
+    std::filesystem::remove_all(RuntimeDir, Ec);
+  };
+
+  if (IsTty) {
+    fextl::fmt::print(stderr, "\r\033[K  \033[32m●\033[0m Building base dynamic linker cache...");
+    std::fflush(stderr);
+  } else if (!Opts.Verbose) {
+    fextl::fmt::print(stderr, "  • Building base dynamic linker cache...\n");
+    std::fflush(stderr);
+  }
+
+  PrintCommand(Cmd, Env);
+  const int Result = RunCommand(Cmd, Env, StepLogPath);
+  if (Result != 0 || !Exists(TempCache)) {
+    if (IsTty) {
+      fextl::fmt::print(stderr, "\r\033[K  \033[31m✗\033[0m Building base dynamic linker cache (exit {})\n", Result);
+    }
+    if (!StepLogPath.empty()) {
+      std::ifstream LogIn(StepLogPath.c_str());
+      std::string Line;
+      while (std::getline(LogIn, Line)) {
+        fextl::fmt::print(stderr, "    {}\n", Line);
+      }
+    }
+    CleanupRuntime();
+    return false;
+  }
+
+  const fextl::string DestEtc = Base + "/etc";
+  const fextl::string DestCacheTmp = DestEtc + "/.ld.so.cache.tmp";
+  const fextl::string DestCache = DestEtc + "/ld.so.cache";
+  std::error_code Ec;
+  std::filesystem::create_directories(DestEtc, Ec);
+  std::filesystem::copy_file(TempCache, DestCacheTmp, std::filesystem::copy_options::overwrite_existing, Ec);
+  if (!Ec) {
+    ::chmod(DestCacheTmp.c_str(), 0644);
+    std::filesystem::rename(DestCacheTmp, DestCache, Ec);
+  }
+  CleanupRuntime();
+  if (Ec) {
+    fextl::fmt::print(stderr, "FEXRootFSFetcher: failed to write '{}': {}\n", DestCache, Ec.message());
+    return false;
+  }
+
+  if (IsTty) {
+    fextl::fmt::print(stderr, "\r\033[K  \033[32m✓\033[0m Built base dynamic linker cache (etc/ld.so.cache)\n");
+    std::fflush(stderr);
+  } else if (!Opts.Verbose) {
+    fextl::fmt::print(stderr, "  ✓ Built base dynamic linker cache (etc/ld.so.cache)\n");
+    std::fflush(stderr);
+  }
+  return true;
+}
+
 bool BuildOverlay(const fextl::string& ScriptsDir, const fextl::string& ManifestPath, const fextl::string& Base,
                   const fextl::string& Cache, const fextl::vector<fextl::string>& Mirrors, bool AssumeVerifiedCache) {
   const fextl::string Overlay = Base + "-overlay";
@@ -734,6 +823,10 @@ int CommandBuild(const fextl::string& NameArgument) {
     fextl::fmt::print("contents listing {}\n", Contents);
   }
 
+  if (!BuildLdconfigCache(Dest)) {
+    return 1;
+  }
+
   if (Opts.SetDefault) {
     const auto Value = ConfigValueFor(Dest, Name);
     if (!SetUserDefaultRootFS(Value)) {
@@ -924,6 +1017,9 @@ int CommandOverlay(const fextl::string& NameArgument) {
     return 0;
   }
 
+  if (!Exists(Base + "/etc/ld.so.cache") && !BuildLdconfigCache(Base)) {
+    return 1;
+  }
   if (!BuildOverlay(*ScriptsDir, Picked->Path, Base, Cache, Mirrors, false)) {
     return 1;
   }

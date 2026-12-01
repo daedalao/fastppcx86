@@ -44,6 +44,14 @@ namespace {
   constexpr std::string_view NoFallthroughPrefixes[] = {
     "/var/lib/pacman"sv, "/var/cache/pacman"sv, "/etc/pacman.conf"sv, "/etc/pacman.d"sv, "/var/log/pacman.log"sv,
   };
+  // Host identity, DNS resolver, timezone, and mount files under /etc: always
+  // resolved on the host (or container /) so bare Arch filesystem package stubs
+  // never hide the running user's UID/GID, DNS nameservers, or fstab mounts.
+  constexpr std::string_view HostOnlyEtcPaths[] = {
+    "/etc/passwd"sv,   "/etc/group"sv,       "/etc/shadow"sv,    "/etc/gshadow"sv,    "/etc/hosts"sv,  "/etc/hostname"sv,
+    "/etc/resolv.conf"sv,                    "/etc/localtime"sv, "/etc/machine-id"sv, "/etc/fstab"sv,  "/etc/subuid"sv,
+    "/etc/subgid"sv,
+  };
   // Directories that only lead to an owned prefix. They are looked up in the
   // overlay so their owned children can be, but are never layered themselves.
   constexpr std::string_view OwnedAncestors[] = {
@@ -75,6 +83,10 @@ namespace {
 
   bool IsNoFallthrough(std::string_view Path) {
     return std::any_of(std::begin(NoFallthroughPrefixes), std::end(NoFallthroughPrefixes), [&](auto P) { return HasPrefix(Path, P); });
+  }
+
+  bool IsHostOnlyEtc(std::string_view Path) {
+    return std::any_of(std::begin(HostOnlyEtcPaths), std::end(HostOnlyEtcPaths), [&](auto P) { return HasPrefix(Path, P); });
   }
 
   bool IsOwnedAncestor(std::string_view Path) {
@@ -575,7 +587,10 @@ RootFSOverlay::Node RootFSOverlay::Resolve(std::string_view In, bool FollowLast)
     bool Found = false;
     int Err = 0;
 
-    if (Owned && std::string_view {C}.starts_with(WhiteoutPrefix)) {
+    const bool HostOnly = Owned && IsHostOnlyEtc(Cand);
+    if (HostOnly) {
+      Hit = Layer::Host;
+    } else if (Owned && std::string_view {C}.starts_with(WhiteoutPrefix)) {
       // Reserved for whiteouts and copy-up temporaries.
       Hit = Layer::Hidden;
       Found = true;
@@ -597,7 +612,7 @@ RootFSOverlay::Node RootFSOverlay::Resolve(std::string_view In, bool FollowLast)
     }
 
     bool ParentOpaque = false;
-    if (!Found && !Err) {
+    if (!HostOnly && !Found && !Err) {
       ParentOpaque = Opaque(Cur.empty() ? fextl::string {"/"} : Cur, S);
       if (S.Lower && !ParentOpaque) {
         if (::fstatat(BaseFD, Rel(Cand), &St, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -608,13 +623,13 @@ RootFSOverlay::Node RootFSOverlay::Resolve(std::string_view In, bool FollowLast)
         }
       }
     }
-    if (!Found && !Err && HaveUpperAncestor) {
+    if (!HostOnly && !Found && !Err && HaveUpperAncestor) {
       // An ancestor directory only the overlay has.
       Hit = Layer::Upper;
       St = UpperAncestor;
       Found = true;
     }
-    if (!Found && !Err) {
+    if (!HostOnly && !Found && !Err) {
       Hit = (!S.Fallthrough || ParentOpaque || (Owned && NoFallthrough(Cand))) ? Layer::Hidden : Layer::Host;
     }
     if (Err) {
@@ -1054,6 +1069,10 @@ std::optional<uint64_t> RootFSOverlay::Openat(int DirFD, const char* Path, int F
   case Layer::Host: {
     struct stat St = N->St;
     if (N->Where == Layer::Host) {
+      if (IsHostOnlyEtc(N->Path)) {
+        int FD = ::open(N->Path.c_str(), Flags, Mode);
+        return FD == -1 ? Fail(errno) : static_cast<uint64_t>(FD);
+      }
       const int R = Follow ? ::stat(N->Path.c_str(), &St) : ::lstat(N->Path.c_str(), &St);
       if (R != 0) {
         if (errno == ENOENT && Creat) {

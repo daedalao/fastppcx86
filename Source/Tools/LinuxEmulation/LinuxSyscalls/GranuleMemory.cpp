@@ -12,6 +12,7 @@ $end_info$
 #include "LinuxSyscalls/GranuleMemory.h"
 #include "LinuxSyscalls/GranuleTable.h"
 #include "LinuxSyscalls/HostOwnedRanges.h"
+#include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/Syscalls.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
@@ -424,6 +425,13 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   const bool Anonymous = (flags & MAP_ANONYMOUS) != 0 || fd < 0;
 
   if (!(flags & MAP_FIXED)) {
+    if (!Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT)) {
+      // MemAllocator32Bit allocates host-aligned ranges inside < 4 GiB and
+      // already handles non-64K file offsets via OffsetFallback (pread).
+      // Falling through to ::mmap(nullptr, ...) below would return a 64-bit
+      // host address above 4 GiB and bypass MappedPages.
+      return false;
+    }
     // The kernel picks the address, and it picks a host-aligned one, which is
     // 4K-aligned and therefore legal for the guest. The only thing that can
     // still be unrepresentable is a file offset the host cannot take.
@@ -498,6 +506,12 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
         *Result = static_cast<uint64_t>(-ENOMEM);
         return true;
       }
+      if (GuestBase < 0x1'0000'0000ULL) {
+        if (auto* Alloc = Hndl->Get32BitAllocator(); Alloc && Alloc->OverlapsHostRange(GuestBase, Size)) {
+          *Result = static_cast<uint64_t>(-ENOMEM);
+          return true;
+        }
+      }
       void* M = ::mmap(reinterpret_cast<void*>(GuestBase), HostSize, FEX::HLE::HardwareTSO::ApplyGuestProt(prot), flags, fd, offset);
       if (M == MAP_FAILED) {
         *Result = static_cast<uint64_t>(-errno);
@@ -507,6 +521,11 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
       std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
       {
         auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
+        if (GuestBase < 0x1'0000'0000ULL) {
+          if (auto* Alloc = Hndl->Get32BitAllocator()) {
+            Alloc->NoteRangeMapped(GuestBase, GuestEnd - GuestBase, prot);
+          }
+        }
         // VMATracking keeps the guest's own length; the granule is what the
         // kernel has, recorded as such so a later sub-granule operation in it
         // does not try to re-back it privately.
@@ -572,6 +591,13 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
   {
     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(Hndl->VMATracking.Mutex, Thread);
     auto& Tracking = Hndl->VMATracking;
+
+    if (GuestBase < 0x1'0000'0000ULL) {
+      if (auto* Alloc = Hndl->Get32BitAllocator(); Alloc && Alloc->OverlapsHostRange(GuestBase, Size)) {
+        *Result = static_cast<uint64_t>(-ENOMEM);
+        return true;
+      }
+    }
 
     if (!(flags & MAP_FIXED)) {
       // Everything the reservation covers is ours now; record it so the loop
@@ -701,6 +727,11 @@ bool Mmap(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, void* addr, 
     // VMATracking keeps describing what the GUEST asked for, at guest
     // granularity. That is the fiction discipline of §7: the granule table is
     // the only place the host's coarser reality is recorded.
+    if (GuestBase < 0x1'0000'0000ULL) {
+      if (auto* Alloc = Hndl->Get32BitAllocator()) {
+        Alloc->NoteRangeMapped(GuestBase, Size, prot);
+      }
+    }
     LateMetadata = Hndl->TrackMmap(Thread, GuestBase, Size, prot, flags, fd, offset, CachedSection);
   }
 
@@ -769,6 +800,12 @@ bool Munmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t lengt
       *Result = static_cast<uint64_t>(-EINVAL);
       return true;
     }
+    if (GuestBase < 0x1'0000'0000ULL) {
+      if (auto* Alloc = Hndl->Get32BitAllocator(); Alloc && Alloc->OverlapsHostRange(GuestBase, Size)) {
+        *Result = 0;
+        return true;
+      }
+    }
 
     for (uint64_t G = GranuleStart; G < GranuleEnd; G += HostSize) {
       const uint64_t SubBase = std::max(GuestBase, G);
@@ -798,6 +835,11 @@ bool Munmap(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t lengt
       Tracking.Granules.RematerialiseIfNeeded(G);
     }
 
+    if (GuestBase < 0x1'0000'0000ULL) {
+      if (auto* Alloc = Hndl->Get32BitAllocator()) {
+        Alloc->NoteRangeUnmapped(GuestBase, Size);
+      }
+    }
     Hndl->TrackMunmap(Thread, addr, Size);
   }
 

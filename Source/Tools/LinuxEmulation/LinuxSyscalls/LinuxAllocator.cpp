@@ -161,6 +161,51 @@ public:
     }
   }
 
+  bool OverlapsHostRange(uintptr_t Base, size_t Length) const override {
+    if (Base >= 0x1'0000'0000ULL || Length == 0) {
+      return false;
+    }
+    std::scoped_lock<std::mutex> lk {AllocMutex};
+    const uint64_t PageAddr = Base >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
+    const uint64_t End = std::min<uint64_t>(0x1'0000'0000ULL, FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_GUEST_PAGE_SIZE));
+    return OverlapsHostReservation(PageAddr, (End >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT) - PageAddr);
+  }
+
+  void NoteRangeMapped(uintptr_t Base, size_t Length, int prot) override {
+    if (Base >= 0x1'0000'0000ULL || Length == 0) {
+      return;
+    }
+    std::scoped_lock<std::mutex> lk {AllocMutex};
+    const uint64_t PageAddr = Base >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
+    const uint64_t End = std::min<uint64_t>(0x1'0000'0000ULL, FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_GUEST_PAGE_SIZE));
+    const size_t PagesLength = (End >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT) - PageAddr;
+    SetUsedPages(PageAddr, PagesLength);
+    NoteGranuleProt(PageAddr, PagesLength, prot, false);
+  }
+
+  void NoteRangeUnmapped(uintptr_t Base, size_t Length) override {
+    if (Base >= 0x1'0000'0000ULL || Length == 0) {
+      return;
+    }
+    std::scoped_lock<std::mutex> lk {AllocMutex};
+    const uint64_t PageAddr = Base >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
+    const uint64_t End = std::min<uint64_t>(0x1'0000'0000ULL, FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_GUEST_PAGE_SIZE));
+    const uint64_t PageEnd = End >> FEXCore::Utils::FEX_GUEST_PAGE_SHIFT;
+    if (PageAddr < 16 || OverlapsHostReservation(PageAddr, PageEnd - PageAddr)) {
+      return;
+    }
+    for (uint64_t Page = PageAddr; Page < PageEnd; ++Page) {
+      MappedPages.reset(Page);
+    }
+    if (GranulePages != 1) {
+      for (uint64_t G = GranuleFloor(PageAddr); G < GranuleCeil(PageEnd); G += GranulePages) {
+        if (!GranuleHasOtherLivePages(G, 0, 0)) {
+          GranuleProt.erase(G);
+        }
+      }
+    }
+  }
+
   // Caller must hold AllocMutex. PageAddr is a page index, PagesLength a count.
   //
   // Bounds-checked internally rather than at the call sites: Mremap validates
@@ -205,7 +250,7 @@ private:
   uint64_t LastScanLocation {};
   uint64_t LastKeyLocation {};
   uint64_t LastKeyLocation32Bit {};
-  std::mutex AllocMutex {};
+  mutable std::mutex AllocMutex {};
   uint64_t FindPageRange(uint64_t Start, size_t Pages) const;
   uint64_t FindPageRange_TopDown(uint64_t Start, size_t Pages) const;
   using FindHandler = uint64_t (MemAllocator32Bit::*)(uint64_t Start, size_t Pages) const;
