@@ -221,6 +221,7 @@ private:
   bool IsSelfNoFollow(const char* Pathname, int flags) const;
 
   bool RootFSPathExists(const char* Filepath) const;
+  bool IsBlockedRootFSHostOnlyTarget(int dirfd, const char* pathname, bool ResolveInRoot = false) const;
   bool UseOverlay(int DirFD, const char* Path) const;
   bool IsThunkRedirectableLibraryDir(const char* Path) const;
   size_t GetRootFSPrefixLen(const char* pathname, size_t len, bool AliasedOnly) const;
@@ -258,6 +259,13 @@ private:
   int64_t ProcFDInode = 0;
   int64_t CodeMapInode = 0;
   dev_t ProcFSDev;
+  // Identity of the RootFS root and RootFS/var directories, for hiding leftover
+  // host-only directories (home, mnt, srv, tmp, var/tmp, ...) in getdents.
+  fextl::string RootFSCanonicalPath;
+  dev_t RootFSDirDev = 0;
+  int64_t RootFSDirInode = 0;
+  dev_t RootFSVarDirDev = 0;
+  int64_t RootFSVarDirInode = 0;
   // Identity of the host /sys/devices/system/cpu directory plus the CPU
   // count reported to the guest, for hiding excess cpu<N> dentries.
   dev_t SysfsCPUDirDev = 0;

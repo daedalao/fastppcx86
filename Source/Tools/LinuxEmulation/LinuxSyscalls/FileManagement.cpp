@@ -328,6 +328,23 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
       RootFSFD = AT_FDCWD;
     } else {
       TrackFEXFD(RootFSFD);
+      char CanonBuf[PATH_MAX];
+      if (const ssize_t CanonLen = FEX::get_fdpath(RootFSFD, CanonBuf); CanonLen > 1 && CanonLen < static_cast<ssize_t>(sizeof(CanonBuf))) {
+        RootFSCanonicalPath.assign(CanonBuf, static_cast<size_t>(CanonLen));
+        while (RootFSCanonicalPath.size() > 1 && RootFSCanonicalPath.back() == '/') {
+          RootFSCanonicalPath.pop_back();
+        }
+      }
+      struct stat RootStat {};
+      if (fstat(RootFSFD, &RootStat) == 0) {
+        RootFSDirDev = RootStat.st_dev;
+        RootFSDirInode = RootStat.st_ino;
+      }
+      struct stat RootVarStat {};
+      if (fstatat(RootFSFD, "var", &RootVarStat, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(RootVarStat.st_mode)) {
+        RootFSVarDirDev = RootVarStat.st_dev;
+        RootFSVarDirInode = RootVarStat.st_ino;
+      }
       Overlay.Init(LDPath(), RootFSFD, AppName);
       if (Overlay.Active()) {
         TrackFEXFD(Overlay.UpperDirFD());
@@ -628,31 +645,199 @@ fextl::string FileManager::GetHostPath(fextl::string& Path, bool AliasedOnly) co
 // and hid the Steam install.
 //
 // Keeping these host-only makes lookup and creation agree by construction.
+static bool HasPathPrefix(std::string_view Path, std::string_view Prefix) {
+  return Path.size() >= Prefix.size() && Path.compare(0, Prefix.size(), Prefix) == 0 &&
+         (Path.size() == Prefix.size() || Path[Prefix.size()] == '/');
+}
+
+static bool NeedsLexicalNorm(std::string_view Path) {
+  if (Path.size() > 1 && Path.back() == '/') {
+    return true;
+  }
+  return Path.find("//") != std::string_view::npos || Path.find("/.") != std::string_view::npos;
+}
+
+static std::string_view NormalizeLexicalPath(std::string_view In, char (&Out)[PATH_MAX]) {
+  size_t Len = 0;
+  Out[Len++] = '/';
+  size_t Pos = 0;
+  while (Pos < In.size()) {
+    while (Pos < In.size() && In[Pos] == '/') {
+      ++Pos;
+    }
+    if (Pos >= In.size()) {
+      break;
+    }
+    size_t End = In.find('/', Pos);
+    if (End == std::string_view::npos) {
+      End = In.size();
+    }
+    const std::string_view Comp = In.substr(Pos, End - Pos);
+    Pos = End;
+    if (Comp == ".") {
+      continue;
+    }
+    if (Comp == "..") {
+      if (Len > 1) {
+        --Len;
+        while (Len > 1 && Out[Len - 1] != '/') {
+          --Len;
+        }
+        if (Len > 1) {
+          --Len;
+        }
+      }
+      continue;
+    }
+    if (Len > 1) {
+      if (Len + 1 >= PATH_MAX) {
+        return {};
+      }
+      Out[Len++] = '/';
+    }
+    if (Len + Comp.size() >= PATH_MAX) {
+      return {};
+    }
+    memcpy(Out + Len, Comp.data(), Comp.size());
+    Len += Comp.size();
+  }
+  Out[Len] = '\0';
+  return std::string_view {Out, Len};
+}
+
+static bool IsHostOnlyDirTree(std::string_view Path) {
+  using namespace std::string_view_literals;
+  constexpr std::string_view HostOnlyDirs[] = {
+    "/home"sv,     "/mnt"sv,  "/media"sv, "/srv"sv,  "/tmp"sv, "/var/tmp"sv,
+    "/var/run"sv,  "/var/lock"sv,         "/dev"sv,  "/run"sv, "/proc"sv,
+    "/sys"sv,
+  };
+  for (const auto Prefix : HostOnlyDirs) {
+    if (HasPathPrefix(Path, Prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool IsHostOnlyPath(const char* pathname) {
+  if (!pathname || pathname[0] != '/') {
+    return false;
+  }
   using namespace std::string_view_literals;
   // Exact match, or a prefix followed by '/', so "/tmpfoo" is not caught.
   // /proc, /sys and /dev are kernel filesystems: a RootFS ships empty mount-point
   // directories for them, and opening <rootfs>/proc breaks *at() calls on proc_fd
   // (Chromium/CEF thread_helpers.cc).
+  // /home, /mnt, /media, /srv, /tmp, /var/tmp, /run must always come from the
+  // host (or container /) rather than empty or polluted RootFS directories.
   // Host identity, resolver, timezone, and mount files in /etc must also resolve
-  // to the host (or container /) rather than bare Arch filesystem package stubs:
-  // otherwise pressure-vessel fails getpwuid_r(uid) on uid 1000, non-resolved
-  // hosts lose /etc/resolv.conf DNS, and Steam hides secondary fstab mounts.
-  constexpr std::string_view HostOnlyPrefixes[] = {
-    "/tmp"sv,          "/var/tmp"sv,    "/dev"sv,       "/run"sv,        "/home"sv,        "/proc"sv,
-    "/sys"sv,          "/etc/passwd"sv, "/etc/group"sv, "/etc/shadow"sv, "/etc/gshadow"sv, "/etc/hosts"sv,
-    "/etc/hostname"sv, "/etc/resolv.conf"sv,            "/etc/localtime"sv,                "/etc/machine-id"sv,
-    "/etc/fstab"sv,    "/etc/subuid"sv, "/etc/subgid"sv,
+  // to the host (or container /) rather than bare Arch filesystem package stubs.
+  constexpr std::string_view HostOnlyEtc[] = {
+    "/etc/passwd"sv,   "/etc/group"sv,       "/etc/shadow"sv,    "/etc/gshadow"sv,    "/etc/hosts"sv,  "/etc/hostname"sv,
+    "/etc/resolv.conf"sv,                    "/etc/localtime"sv, "/etc/machine-id"sv, "/etc/fstab"sv,  "/etc/mtab"sv,
+    "/etc/subuid"sv,   "/etc/subgid"sv,
   };
 
-  const std::string_view Path {pathname};
-  for (const auto Prefix : HostOnlyPrefixes) {
-    if (Path.size() >= Prefix.size() && Path.compare(0, Prefix.size(), Prefix) == 0 &&
-        (Path.size() == Prefix.size() || Path[Prefix.size()] == '/')) {
+  const std::string_view Raw {pathname};
+  char NormBuf[PATH_MAX];
+  const std::string_view Path = NeedsLexicalNorm(Raw) ? NormalizeLexicalPath(Raw, NormBuf) : Raw;
+  if (Path.empty()) {
+    return false;
+  }
+  if (IsHostOnlyDirTree(Path)) {
+    return true;
+  }
+  for (const auto Prefix : HostOnlyEtc) {
+    if (HasPathPrefix(Path, Prefix)) {
       return true;
     }
   }
   return false;
+}
+
+bool FileManager::IsBlockedRootFSHostOnlyTarget(int dirfd, const char* pathname, bool ResolveInRoot) const {
+  if (!pathname || pathname[0] == '\0') {
+    return false;
+  }
+  std::string_view BaseView {LDPath()};
+  while (BaseView.size() > 1 && BaseView.back() == '/') {
+    BaseView.remove_suffix(1);
+  }
+  if (BaseView.empty() || BaseView == "/") {
+    return false;
+  }
+  const std::string_view CanonBaseView {RootFSCanonicalPath};
+  const std::string_view UpperView = Overlay.Active() ? std::string_view {Overlay.UpperPath()} : std::string_view {};
+
+  auto MatchesRootPrefix = [](std::string_view FullPath, std::string_view RootPrefix) -> bool {
+    return !RootPrefix.empty() && FullPath.size() > RootPrefix.size() && FullPath.compare(0, RootPrefix.size(), RootPrefix) == 0 &&
+           FullPath[RootPrefix.size()] == '/' && IsHostOnlyDirTree(FullPath.substr(RootPrefix.size()));
+  };
+
+  auto MatchesBlockedLayerSubpath = [&](std::string_view FullPath) -> bool {
+    return MatchesRootPrefix(FullPath, BaseView) ||
+           (!CanonBaseView.empty() && CanonBaseView != BaseView && MatchesRootPrefix(FullPath, CanonBaseView)) ||
+           MatchesRootPrefix(FullPath, UpperView);
+  };
+
+  const std::string_view Raw {pathname};
+  char NormBuf[PATH_MAX];
+
+  if (Raw[0] == '/' && !(ResolveInRoot && dirfd != AT_FDCWD)) {
+    const std::string_view Full = NeedsLexicalNorm(Raw) ? NormalizeLexicalPath(Raw, NormBuf) : Raw;
+    return !Full.empty() && MatchesBlockedLayerSubpath(Full);
+  }
+
+  char DirBuf[PATH_MAX];
+  const ssize_t DirLen = (dirfd == AT_FDCWD) ? ::readlink("/proc/self/cwd", DirBuf, sizeof(DirBuf)) : FEX::get_fdpath(dirfd, DirBuf);
+  if (DirLen <= 0 || DirLen >= static_cast<ssize_t>(sizeof(DirBuf)) || DirBuf[0] != '/') {
+    return false;
+  }
+  const std::string_view DirView {DirBuf, static_cast<size_t>(DirLen)};
+  if (DirView.ends_with(" (deleted)")) {
+    return false;
+  }
+
+  char Joined[PATH_MAX];
+  if (ResolveInRoot && dirfd != AT_FDCWD) {
+    char ScopedRel[PATH_MAX];
+    const std::string_view RelNorm = NormalizeLexicalPath(Raw, ScopedRel);
+    if (RelNorm.empty()) {
+      return false;
+    }
+    char NormDirBuf[PATH_MAX];
+    const std::string_view BaseDir = NeedsLexicalNorm(DirView) ? NormalizeLexicalPath(DirView, NormDirBuf) : DirView;
+    if (BaseDir.empty()) {
+      return false;
+    }
+    if (RelNorm == "/") {
+      return MatchesBlockedLayerSubpath(BaseDir);
+    }
+    const size_t PrefixLen = (BaseDir == "/") ? 0 : BaseDir.size();
+    if (PrefixLen + RelNorm.size() >= sizeof(Joined)) {
+      return false;
+    }
+    if (PrefixLen > 0) {
+      memcpy(Joined, BaseDir.data(), PrefixLen);
+    }
+    memcpy(Joined + PrefixLen, RelNorm.data(), RelNorm.size());
+    Joined[PrefixLen + RelNorm.size()] = '\0';
+    return MatchesBlockedLayerSubpath(std::string_view {Joined, PrefixLen + RelNorm.size()});
+  }
+
+  const size_t PrefixLen = (DirView == "/") ? 0 : DirView.size();
+  if (PrefixLen + 1 + Raw.size() >= sizeof(Joined)) {
+    return false;
+  }
+  if (PrefixLen > 0) {
+    memcpy(Joined, DirView.data(), PrefixLen);
+  }
+  Joined[PrefixLen] = '/';
+  memcpy(Joined + PrefixLen + 1, Raw.data(), Raw.size());
+  Joined[PrefixLen + 1 + Raw.size()] = '\0';
+  const std::string_view Full = NormalizeLexicalPath(std::string_view {Joined, PrefixLen + 1 + Raw.size()}, NormBuf);
+  return !Full.empty() && MatchesBlockedLayerSubpath(Full);
 }
 
 bool FileManager::IsThunkRedirectableLibraryDir(const char* Path) const {
@@ -720,6 +905,10 @@ fextl::string FileManager::GetEmulatedPath(const char* pathname, bool FollowSyml
     while (FEX::HLE::IsSymlink(AT_FDCWD, Path.c_str())) {
       auto SymlinkSize = FEX::HLE::GetSymlink(AT_FDCWD, Path.c_str(), Filename, PATH_MAX - 1);
       if (SymlinkSize > 0 && Filename[0] == '/') {
+        Filename[SymlinkSize] = '\0';
+        if (IsHostOnlyPath(Filename)) {
+          return {};
+        }
         Path = RootFSPath;
         Path += std::string_view(Filename, SymlinkSize);
       } else {
@@ -851,6 +1040,9 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
           // 3) Switch to the next temporary index. (We don't want to overwrite the current one on the next loop iteration).
           // 4) Run the loop again.
           CurrentTmp[SymlinkSize] = 0;
+          if (IsHostOnlyPath(CurrentTmp)) {
+            return NoEntry;
+          }
           SubPath = CurrentTmp;
           CurrentIndex ^= 1;
         } else {
@@ -950,13 +1142,17 @@ bool FileManager::UseOverlay(int DirFD, const char* Path) const {
   return GetEmulatedFDPath(DirFD, Path, false, TmpFilename).FD != AT_FDCWD;
 }
 
-#define TRY_OVERLAY(DirFD, Path, Call)         \
-  do {                                         \
-    if (UseOverlay((DirFD), (Path))) {         \
-      if (auto OverlayResult = Overlay.Call) { \
-        return *OverlayResult;                 \
-      }                                        \
-    }                                          \
+#define TRY_OVERLAY(DirFD, Path, Call)                    \
+  do {                                                    \
+    if (IsBlockedRootFSHostOnlyTarget((DirFD), (Path))) { \
+      errno = ENOENT;                                     \
+      return -1;                                          \
+    }                                                     \
+    if (UseOverlay((DirFD), (Path))) {                    \
+      if (auto OverlayResult = Overlay.Call) {            \
+        return *OverlayResult;                            \
+      }                                                   \
+    }                                                     \
   } while (0)
 
 static bool NamesDescriptor(const char* pathname, uint64_t flags) {
@@ -1004,6 +1200,9 @@ uint64_t FileManager::Fremovexattr(int fd, const char* name) {
 }
 
 bool FileManager::IsOverlayHidden(const char* pathname) const {
+  if (pathname && pathname[0] == '/' && IsBlockedRootFSHostOnlyTarget(AT_FDCWD, pathname)) {
+    return true;
+  }
   return pathname && pathname[0] == '/' && UseOverlay(AT_FDCWD, pathname) && Overlay.IsHidden(pathname);
 }
 
@@ -1719,8 +1918,14 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
 uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_how* how, size_t usize) {
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
-  if (how->resolve == 0) {
-    TRY_OVERLAY(dirfs, SelfPath, Openat(dirfs, SelfPath, static_cast<int>(how->flags), static_cast<uint32_t>(how->mode)));
+  if (IsBlockedRootFSHostOnlyTarget(dirfs, SelfPath, how && (how->resolve & RESOLVE_IN_ROOT))) {
+    errno = ENOENT;
+    return -1;
+  }
+  if (how->resolve == 0 && UseOverlay(dirfs, SelfPath)) {
+    if (auto OverlayResult = Overlay.Openat(dirfs, SelfPath, static_cast<int>(how->flags), static_cast<uint32_t>(how->mode))) {
+      return *OverlayResult;
+    }
   }
 
   int32_t fd = -1;
@@ -1982,6 +2187,10 @@ uint64_t FileManager::Linkat(int olddirfd, const char* oldpath, int newdirfd, co
   const char* OldSelfPath = OldNewPath ? OldNewPath->data() : nullptr;
   auto NewNewPath = GetSelf(newpath);
   const char* NewSelfPath = NewNewPath ? NewNewPath->data() : nullptr;
+  if (IsBlockedRootFSHostOnlyTarget(olddirfd, OldSelfPath) || IsBlockedRootFSHostOnlyTarget(newdirfd, NewSelfPath)) {
+    errno = ENOENT;
+    return -1;
+  }
   if (UseOverlay(olddirfd, OldSelfPath) && UseOverlay(newdirfd, NewSelfPath)) {
     if (auto OverlayResult = Overlay.Linkat(olddirfd, OldSelfPath, newdirfd, NewSelfPath, flags)) {
       return *OverlayResult;
@@ -2109,6 +2318,10 @@ uint64_t FileManager::Renameat2(int olddirfd, const char* oldpath, int newdirfd,
   const char* OldSelfPath = OldNewPath ? OldNewPath->data() : nullptr;
   auto NewNewPath = GetSelf(newpath);
   const char* NewSelfPath = NewNewPath ? NewNewPath->data() : nullptr;
+  if (IsBlockedRootFSHostOnlyTarget(olddirfd, OldSelfPath) || IsBlockedRootFSHostOnlyTarget(newdirfd, NewSelfPath)) {
+    errno = ENOENT;
+    return -1;
+  }
   if (UseOverlay(olddirfd, OldSelfPath) && UseOverlay(newdirfd, NewSelfPath)) {
     if (auto OverlayResult = Overlay.Renameat2(olddirfd, OldSelfPath, newdirfd, NewSelfPath, flags)) {
       return *OverlayResult;
@@ -2534,6 +2747,10 @@ uint64_t FileManager::SetxattrAt(int dfd, const char* pathname, uint32_t at_flag
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  if (!NamesDescriptor(pathname, at_flags) && IsBlockedRootFSHostOnlyTarget(dfd, SelfPath)) {
+    errno = ENOENT;
+    return -1;
+  }
   if (UseOverlay(dfd, SelfPath) && uargs && usize >= sizeof(xattr_args)) {
     xattr_args Args {};
     if (FaultSafeUserMemAccess::CopyFromUser(&Args, uargs, sizeof(Args)) == 0) {
@@ -2563,6 +2780,10 @@ uint64_t FileManager::GetxattrAt(int dfd, const char* pathname, uint32_t at_flag
 
   auto NewPath = GetSelf(pathname);
   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+  if (!NamesDescriptor(pathname, at_flags) && IsBlockedRootFSHostOnlyTarget(dfd, SelfPath)) {
+    errno = ENOENT;
+    return -1;
+  }
   if (UseOverlay(dfd, SelfPath) && uargs && usize >= sizeof(xattr_args)) {
     xattr_args Args {};
     if (FaultSafeUserMemAccess::CopyFromUser(&Args, uargs, sizeof(Args)) == 0) {
@@ -2668,6 +2889,23 @@ void FileManager::UpdatePID(uint32_t PID) {
 bool FileManager::IsHiddenDentry(int ParentDirFD, uint64_t inode, const char* Name) const {
   if (IsProtectedFile(ParentDirFD, inode)) {
     return true;
+  }
+  if (RootFSDirInode != 0 && Name &&
+      (strcmp(Name, "home") == 0 || strcmp(Name, "mnt") == 0 || strcmp(Name, "media") == 0 || strcmp(Name, "srv") == 0 ||
+       strcmp(Name, "tmp") == 0 || strcmp(Name, "dev") == 0 || strcmp(Name, "run") == 0 || strcmp(Name, "proc") == 0 ||
+       strcmp(Name, "sys") == 0)) {
+    struct stat Buffer {};
+    if (fstat(ParentDirFD, &Buffer) >= 0 && Buffer.st_dev == RootFSDirDev &&
+        Buffer.st_ino == static_cast<decltype(Buffer.st_ino)>(RootFSDirInode)) {
+      return true;
+    }
+  }
+  if (RootFSVarDirInode != 0 && Name && (strcmp(Name, "tmp") == 0 || strcmp(Name, "run") == 0 || strcmp(Name, "lock") == 0)) {
+    struct stat Buffer {};
+    if (fstat(ParentDirFD, &Buffer) >= 0 && Buffer.st_dev == RootFSVarDirDev &&
+        Buffer.st_ino == static_cast<decltype(Buffer.st_ino)>(RootFSVarDirInode)) {
+      return true;
+    }
   }
   // Hide /sys/devices/system/cpu/cpu<N> for N >= the reported CPU count.
   // The emulated online/present files already clamp what the guest is told,

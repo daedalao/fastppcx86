@@ -226,7 +226,9 @@ void Init() {
     if (LogFile == "stderr") {
       LogFD = FEX::MoveFDOutOfGuestRange(dup(STDERR_FILENO));
     } else if (LogFile == "server") {
-      Logging::FEXServer::FEXServerFD = FEXServerClient::RequestLogFD(FEXServerClient::GetServerFD());
+      if (FEXServerClient::GetServerFD() != -1) {
+        Logging::FEXServer::FEXServerFD = FEXServerClient::RequestLogFD(FEXServerClient::GetServerFD());
+      }
       if (FEXServer::FEXServerFD != -1) {
         LogMan::Throw::InstallHandler(Logging::FEXServer::AssertHandler);
         LogMan::Msg::InstallHandler(Logging::FEXServer::MsgHandler);
@@ -867,7 +869,7 @@ int main(int argc, char** argv, char** const envp) {
     const char* Env = getenv("FEX_SERVERCODECACHE");
     return Env && *Env && *Env != '0';
   }();
-  if (ServerCodeCache) {
+  if (ServerCodeCache && FEXServerClient::GetServerFD() != -1) {
     CTX->SetCodeMapWriter(fextl::make_unique<FEXCore::CodeMapWriter>(*SyscallHandler));
   }
 
@@ -894,7 +896,9 @@ int main(int argc, char** argv, char** const envp) {
   if (FEX::Logging::OutputFD > 2) {
     SyscallHandler->FM.TrackFEXFD(FEX::Logging::OutputFD);
   }
-  SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
+  if (FEXServerClient::GetServerFD() != -1) {
+    SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
+  }
   if (FEX::Logging::FEXServer::FEXServerFD != -1) {
     SyscallHandler->FM.TrackFEXFD(FEX::Logging::FEXServer::FEXServerFD);
   }
@@ -948,7 +952,7 @@ int main(int argc, char** argv, char** const envp) {
   // output nobody loaded. The runtime writer (SaveCodeCaches, FEX_CODECACHESCOPE) is the
   // generator whose id matches its reader, and it needs no server help.
   {
-    if (ServerCodeCache) {
+    if (ServerCodeCache && FEXServerClient::GetServerFD() != -1) {
       FEXServerClient::PopulateCodeCache(FEXServerClient::GetServerFD(), Loader.GetMainElfFD(), FEXCore::Config::Get_MULTIBLOCK());
     }
   }

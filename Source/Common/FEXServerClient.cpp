@@ -202,7 +202,7 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
   SizeOfAddr = sizeof(addr.sun_family) + SizeOfSocketString;
 
   if (connect(SocketFD, reinterpret_cast<struct sockaddr*>(&addr), SizeOfAddr) == -1) {
-    if (ConnectionOption == ConnectionOption::Default || errno != ECONNREFUSED) {
+    if (ConnectionOption == ConnectionOption::Default) {
       LogMan::Msg::EFmt("Couldn't connect to FEXServer socket {} {}", ServerSocketName, errno);
     }
   } else {
@@ -219,7 +219,7 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
   strncpy(addr.sun_path, ServerSocketPath.data(), SizeOfSocketString);
   SizeOfAddr = sizeof(addr.sun_family) + SizeOfSocketString;
   if (connect(SocketFD, reinterpret_cast<struct sockaddr*>(&addr), SizeOfAddr) == -1) {
-    if (ConnectionOption == ConnectionOption::Default || (errno != ECONNREFUSED && errno != ENOENT)) {
+    if (ConnectionOption == ConnectionOption::Default) {
       LogMan::Msg::EFmt("Couldn't connect to FEXServer socket {} {}", ServerSocketPath, errno);
     }
   } else {
@@ -231,27 +231,36 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
 }
 
 bool SetupClient(std::string_view InterpreterPath) {
-  ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
-  if (ServerFD == -1) {
-    return false;
+  FEX_CONFIG_OPT(LDPath, ROOTFS);
+  FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+  FEX_CONFIG_OPT(OutputLog, OUTPUTLOG);
+  const char* ServerCacheEnv = getenv("FEX_SERVERCODECACHE");
+  const bool ServerCodeCache = ServerCacheEnv && *ServerCacheEnv && *ServerCacheEnv != '0';
+  const bool RootFSIsImage = FEX::FormatCheck::IsSquashFS(LDPath()) || FEX::FormatCheck::IsEroFS(LDPath());
+  const bool WantsServerLog = !SilentLog() && OutputLog() == "server";
+  const bool NeedsServer = RootFSIsImage || WantsServerLog || ServerCodeCache;
+
+  if (!NeedsServer) {
+    // Extracted directory RootFSes need no FEXServer mount. Connect opportunistically
+    // if a server is already reachable, and succeed immediately without forking or
+    // stalling 5s when isolated in a sandbox (e.g. Chromium's CLONE_NEWNET Zygote
+    // inside pressure-vessel).
+    ServerFD = FEXServerClient::ConnectToServer(ConnectionOption::NoPrintConnectionError);
+    return true;
   }
 
-  // If we were started in a container then we want to use the rootfs that they provided.
-  // In the pressure-vessel case this is a combination of our rootfs and the steam soldier runtime.
-  if (FEXCore::Config::FindContainer() != "pressure-vessel") {
-    FEX_CONFIG_OPT(LDPath, ROOTFS);
-    fextl::string RootFSPath = FEXServerClient::RequestRootFSPath(ServerFD);
+  ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
+  if (ServerFD == -1) {
+    return !RootFSIsImage;
+  }
 
-    // Only overwrite the configured rootfs if the server returned a non-empty path. An empty response
-    // can come from a fresh per-uid FEXServer (e.g. one spawned as `_apt`) that has no MountFolder yet,
-    // and clobbering CONFIG_ROOTFS with "" makes every subsequent guest ELF fail to load.
+  // Only overwrite CONFIG_ROOTFS when the configured rootfs is an image that
+  // FEXServer mounts; directory RootFSes keep their own path.
+  if (RootFSIsImage && FEXCore::Config::FindContainer() != "pressure-vessel") {
+    fextl::string RootFSPath = FEXServerClient::RequestRootFSPath(ServerFD);
     if (!RootFSPath.empty()) {
       FEXCore::Config::Set(FEXCore::Config::CONFIG_ROOTFS, RootFSPath);
-    } else if (FEX::FormatCheck::IsSquashFS(LDPath()) || FEX::FormatCheck::IsEroFS(LDPath())) {
-      // Only an error when the configured rootfs is an image the server should
-      // have mounted. With no rootfs (static programs) or a directory, an empty
-      // answer is normal; logging it at error level would print it after every
-      // guest that exits with a nonzero status.
+    } else {
       LogMan::Msg::EFmt("FEXServer returned empty rootfs path; keeping configured value");
     }
   }

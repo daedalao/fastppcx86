@@ -38,9 +38,8 @@ import urllib.request
 FORMAT = "1"
 SKIP_MEMBERS = {".PKGINFO", ".INSTALL", ".MTREE", ".BUILDINFO", ".CHANGELOG"}
 # Bare host-identity, DNS, timezone, and mount template stubs shipped by Arch's
-# `filesystem` package. Skipping them in the extracted sysroot (alongside FEX's
-# IsHostOnlyPath routing) ensures guests and container wrappers (pressure-vessel)
-# always see the real host /etc/passwd, /etc/group, /etc/resolv.conf, and /etc/fstab.
+# `filesystem` package, plus runtime/mount-point/kernel-FS directory trees that
+# belong strictly to the host (or container /) rather than the RootFS.
 HOST_ETC_STUBS = {
     "etc/passwd",
     "etc/group",
@@ -55,6 +54,26 @@ HOST_ETC_STUBS = {
     "etc/subuid",
     "etc/subgid",
 }
+HOST_ONLY_DIRS = (
+    "home",
+    "mnt",
+    "media",
+    "srv",
+    "tmp",
+    "var/tmp",
+    "var/run",
+    "var/lock",
+    "dev",
+    "run",
+    "proc",
+    "sys",
+)
+
+
+def is_host_only_rel(rel):
+    if rel in HOST_ETC_STUBS:
+        return True
+    return any(rel == d or rel.startswith(d + "/") for d in HOST_ONLY_DIRS)
 # Systemd/udev/kernel hooks that target PID 1, root udevd, or host kernel state
 # and therefore cannot run inside a rootless user-namespace guest pacman transaction.
 MASKED_SYSTEMD_HOOKS = (
@@ -673,7 +692,7 @@ def extract(pkgs_paths, dest, force):
                 if rel == ".INSTALL":
                     scriptlets.append(pname)
                 continue
-            if rel in HOST_ETC_STUBS:
+            if is_host_only_rel(rel):
                 continue
             full = os.path.join(dest, rel)
             ensure_parent(dest, rel, dirmodes)
@@ -715,6 +734,18 @@ def extract(pkgs_paths, dest, force):
             os.chmod(full, mode)
         bar.update(idx, f"({idx}/{len(sources)}) {pname}")
     ca_count = populate_ca_bundle(dest)
+    # Materialize standard systemd-tmpfiles /etc symlinks (usr/lib/tmpfiles.d/etc.conf)
+    # that Arch's filesystem package creates post-install rather than in the tarball;
+    # pressure-vessel's srt-client-container bind-mounts <rootfs>/etc/os-release via bwrap.
+    etc_dir = os.path.join(dest, "etc")
+    os.makedirs(etc_dir, exist_ok=True)
+    if os.path.isfile(os.path.join(dest, "usr", "lib", "os-release")):
+        os_rel_link = os.path.join(etc_dir, "os-release")
+        if not os.path.lexists(os_rel_link):
+            os.symlink("../usr/lib/os-release", os_rel_link)
+    mtab_link = os.path.join(etc_dir, "mtab")
+    if not os.path.lexists(mtab_link):
+        os.symlink("../proc/self/mounts", mtab_link)
     for rel in sorted(dirmodes, key=lambda r: -r.count("/")):
         os.chmod(os.path.join(dest, rel), dirmodes[rel])
     os.chmod(dest, 0o755)
@@ -914,6 +945,8 @@ def read_package(path, dest=None, base=None):
             if want_md5:
                 md5s[rel] = hashlib.md5(fobj.read()).hexdigest()
             continue
+        if is_host_only_rel(rel):
+            continue
         full = os.path.join(dest, rel)
         if base:
             parts = rel.split("/")
@@ -1086,7 +1119,7 @@ def adjust_pacman_conf(dest):
         has_multilib = any(ln.strip() == "[multilib]" for ln in lines)
         has_disable_sandbox = any(ln.strip() == "DisableSandbox" for ln in lines)
         has_noextract = any(ln.lstrip().startswith("NoExtract") for ln in lines)
-        noextract_globs = " ".join(sorted(HOST_ETC_STUBS))
+        noextract_globs = " ".join(sorted(HOST_ETC_STUBS) + [f"{d}*" for d in HOST_ONLY_DIRS])
         while i < len(lines):
             line = lines[i]
             if line.strip() == "[options]" and not has_noextract:

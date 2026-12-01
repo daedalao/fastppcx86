@@ -2512,6 +2512,10 @@ int SyscallHandler::OpenCodeMapFile() {
     return -1;
   }
 
+  if (FEXServerClient::GetServerFD() == -1) {
+    close(ProgramFD);
+    return -1;
+  }
   int CodeMapFD = FEXServerClient::RequestCodeMapFD(FEXServerClient::GetServerFD(), ProgramFD, Multiblock);
   close(ProgramFD);
   if (CodeMapFD == -1) {

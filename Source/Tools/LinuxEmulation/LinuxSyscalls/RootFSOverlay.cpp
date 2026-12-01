@@ -44,13 +44,18 @@ namespace {
   constexpr std::string_view NoFallthroughPrefixes[] = {
     "/var/lib/pacman"sv, "/var/cache/pacman"sv, "/etc/pacman.conf"sv, "/etc/pacman.d"sv, "/var/log/pacman.log"sv,
   };
+  // Host runtime, mount-point, and kernel-FS trees: always resolved on the host
+  // (or container /), even if reached via a symlink out of /usr, /etc, or /opt.
+  constexpr std::string_view HostOnlyDirTrees[] = {
+    "/home"sv, "/mnt"sv, "/media"sv, "/srv"sv, "/tmp"sv, "/var/tmp"sv, "/var/run"sv, "/var/lock"sv, "/dev"sv, "/run"sv, "/proc"sv, "/sys"sv,
+  };
   // Host identity, DNS resolver, timezone, and mount files under /etc: always
   // resolved on the host (or container /) so bare Arch filesystem package stubs
   // never hide the running user's UID/GID, DNS nameservers, or fstab mounts.
   constexpr std::string_view HostOnlyEtcPaths[] = {
     "/etc/passwd"sv,   "/etc/group"sv,       "/etc/shadow"sv,    "/etc/gshadow"sv,    "/etc/hosts"sv,  "/etc/hostname"sv,
-    "/etc/resolv.conf"sv,                    "/etc/localtime"sv, "/etc/machine-id"sv, "/etc/fstab"sv,  "/etc/subuid"sv,
-    "/etc/subgid"sv,
+    "/etc/resolv.conf"sv,                    "/etc/localtime"sv, "/etc/machine-id"sv, "/etc/fstab"sv,  "/etc/mtab"sv,
+    "/etc/subuid"sv,   "/etc/subgid"sv,
   };
   // Directories that only lead to an owned prefix. They are looked up in the
   // overlay so their owned children can be, but are never layered themselves.
@@ -83,6 +88,10 @@ namespace {
 
   bool IsNoFallthrough(std::string_view Path) {
     return std::any_of(std::begin(NoFallthroughPrefixes), std::end(NoFallthroughPrefixes), [&](auto P) { return HasPrefix(Path, P); });
+  }
+
+  bool IsHostOnlyDirTree(std::string_view Path) {
+    return std::any_of(std::begin(HostOnlyDirTrees), std::end(HostOnlyDirTrees), [&](auto P) { return HasPrefix(Path, P); });
   }
 
   bool IsHostOnlyEtc(std::string_view Path) {
@@ -587,7 +596,7 @@ RootFSOverlay::Node RootFSOverlay::Resolve(std::string_view In, bool FollowLast)
     bool Found = false;
     int Err = 0;
 
-    const bool HostOnly = Owned && IsHostOnlyEtc(Cand);
+    const bool HostOnly = IsHostOnlyDirTree(Cand) || (Owned && IsHostOnlyEtc(Cand));
     if (HostOnly) {
       Hit = Layer::Host;
     } else if (Owned && std::string_view {C}.starts_with(WhiteoutPrefix)) {
