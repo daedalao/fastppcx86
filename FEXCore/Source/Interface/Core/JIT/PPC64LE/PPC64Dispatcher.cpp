@@ -892,31 +892,25 @@ void PPC64Dispatcher::EmitDispatcher() {
   // Same encoding X87Ops.cpp already emits for unsupported fstp conversions.
   tw(31, r0, r0);
 
-  // SIGSEGV stub DELIBERATELY stays silent — do not "fix" it to match the two
-  // above without reading this.
+  // GuestSignal_SIGSEGV raises a real host SIGSEGV (SEGV_MAPERR at 0x0) for
+  // page-fault Break ops (NoExecOp -> X86_TRAPNO_PF), while DEF_OP(Break)
+  // keeps PermissionRestrictedOp (HLT -> X86_TRAPNO_GP) on the direct
+  // PopCalleeSavedRegisters + blr exit so the ~6672 ASM ctest cases continue
+  // to terminate cleanly without delivering SIGSEGV.
   //
-  // Guest HLT lowers to BreakOp(SIGSEGV), and HLT is how the ~2200 ASM tests
-  // terminate: silent stub → blr out of ExecuteThread → FEXInterpreter runs its
-  // normal teardown and returns StatusCode. Making this fault would change how
-  // roughly 6672 of the 7011 ctest cases end, which is why the 6/7011 gate has
-  // no bearing on the SIGILL/SIGTRAP change above — no ASM test uses UD2 or
-  // INT3, verified by search.
-  //
-  // The same stub also serves NoExec entry-block faults, which guests *should*
-  // see, so this is genuinely two behaviours sharing one stub. Separating them
-  // needs the Break op to distinguish its callers — the same missing IR field
-  // noted above. Until then silence is the safer default here and delivery is
-  // the safer default there.
-  //
-  // (The prior comment claimed a real fault "breaks the worker pool init" for
-  // Steam. That claim traces to f78e0613d, which is a pure comment diff whose
-  // own message calls it "exploration that got reverted to a clean blr" — no
-  // code ever implemented or tested it. Treated as an untested hypothesis, not
-  // a finding.)
+  // HandleSegfault returns false immediately on SEGV_MAPERR, and
+  // SignalDelegator -> GuestFramesManagement delivers the synthesized guest
+  // SIGSEGV using SynchronousFaultData (si_code, si_addr = OriginalRIP,
+  // REG_TRAPNO = 14, REG_ERR = X86_PF_PROT|X86_PF_USER|X86_PF_INSTR, CR2).
   GuestSignal_SIGSEGV_Address = reinterpret_cast<uint64_t>(GetCursorAddress<uint8_t*>());
   SpillStaticRegs(TMP1);
-  PopCalleeSavedRegisters();
-  blr();
+  if (CTX->ExitOnHLTEnabled()) {
+    PopCalleeSavedRegisters();
+    blr();
+  } else {
+    li(TMP1, 0);
+    lbz(TMP1, 0, TMP1);
+  }
 
   // ==============================================================
   // SignalReturnHandler — sentinel for signal-return state restore.

@@ -462,14 +462,26 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(uint64_t InitialRIP, ui
 }
 
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
+  bool Found = false;
   {
     std::lock_guard lk(ThreadCreationMutex);
     auto It = std::find(Threads.begin(), Threads.end(), Thread);
-    LOGMAN_THROW_A_FMT(It != Threads.end(), "Thread wasn't in Threads");
-    Threads.erase(It);
-    if (Threads.empty()) {
-      Thread->Thread->CTX->FlushAndCloseCodeMap();
+    if (It != Threads.end()) {
+      Threads.erase(It);
+      Found = true;
+      if (Threads.empty()) {
+        Thread->Thread->CTX->FlushAndCloseCodeMap();
+      }
     }
+  }
+
+  if (!Found) {
+    // ~ThreadManager() already claimed ownership of RemainingThreads during
+    // process teardown and is joining ExecutionThread outside ThreadCreationMutex.
+    // Leave ExecutionThread joinable for the destructor and drop our idle ref.
+    --IdleWaitRefCount;
+    IdleWaitCV.notify_all();
+    return;
   }
 
   Stat.DeallocateSlot(Thread->Thread->ThreadStats);
@@ -662,6 +674,14 @@ void ThreadManager::Stop(bool IgnoreCurrentThread) {
   if (CurrentThread) {
     StopThread(CurrentThread);
   }
+
+  // When stopping sibling worker threads from the main/exiting thread, wait for
+  // them to finish DestroyThread before teardown proceeds to SaveCodeCaches or
+  // ~ThreadManager().
+  if (IgnoreCurrentThread) {
+    std::unique_lock<std::mutex> lk(IdleWaitMutex);
+    IdleWaitCV.wait_for(lk, std::chrono::milliseconds(1000), [this] { return IdleWaitRefCount.load() <= 1; });
+  }
 }
 
 void ThreadManager::SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
@@ -776,11 +796,18 @@ void ThreadManager::WaitForIdle() {
 }
 
 ThreadManager::~ThreadManager() {
-  std::lock_guard lk(ThreadCreationMutex);
+  fextl::vector<FEX::HLE::ThreadStateObject*> RemainingThreads;
+  {
+    std::lock_guard lk(ThreadCreationMutex);
+    RemainingThreads = std::move(Threads);
+    Threads.clear();
+  }
 
-  for (auto& Thread : Threads) {
+  // Never hold ThreadCreationMutex across HandleThreadDeletion (pthread_join):
+  // any straggler worker unwinding through ThreadHandler -> DestroyThread
+  // acquires ThreadCreationMutex before returning from its start routine.
+  for (auto& Thread : RemainingThreads) {
     HandleThreadDeletion(Thread);
   }
-  Threads.clear();
 }
 } // namespace FEX::HLE

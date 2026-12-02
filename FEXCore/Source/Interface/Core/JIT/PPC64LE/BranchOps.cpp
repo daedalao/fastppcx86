@@ -1092,6 +1092,15 @@ DEF_OP(Break) {
       offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
     break;
   case FEXCore::Core::FAULT_SIGSEGV:
+    if (Op->Reason.TrapNumber != FEXCore::X86State::X86_TRAPNO_PF) {
+      // PermissionRestrictedOp (guest HLT -> X86_TRAPNO_GP): exit the
+      // dispatcher cleanly for the ASM test harness. Instruction-fetch page
+      // faults (NoExecOp -> X86_TRAPNO_PF) fall through to GuestSignal_SIGSEGV
+      // so guest SEH / signal handlers receive SIGSEGV at the faulting RIP.
+      PopCalleeSavedRegisters();
+      blr();
+      return;
+    }
     sig_off = static_cast<int32_t>(
       offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
     break;

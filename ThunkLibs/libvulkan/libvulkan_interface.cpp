@@ -5292,16 +5292,11 @@ struct fex_gen_config<vkGetDeviceImageSubresourceLayoutKHR> {};
 // symbol entirely, and Proton's guest-side Python resolves it out of
 // libvulkan.so.1 before launching anything -- so every 64-bit title died at
 // startup with "undefined symbol: vkEnumerateDeviceExtensionProperties".
-#ifdef IS_32BIT_THUNK
-// Filters the extensions we enable behind the guest's back out of what it sees.
+// Filters internal and unthunked host extensions out of what the guest sees
+// on both 32-bit and 64-bit guests.
 template<>
 struct fex_gen_config<vkEnumerateDeviceExtensionProperties> : fexgen::custom_host_impl {};
 template<>
 struct fex_gen_param<vkEnumerateDeviceExtensionProperties, 3, VkExtensionProperties*> : fexgen::ptr_passthrough {};
-#else
-// 64-bit enables no extensions of its own, so it needs the plain thunk.
-template<>
-struct fex_gen_config<vkEnumerateDeviceExtensionProperties> {};
-#endif
 
 } // namespace internal

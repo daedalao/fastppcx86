@@ -1310,74 +1310,6 @@ static void EnablePlacedMapsForDevice(VkPhysicalDevice PhysicalDevice, VkDevice 
   fflush(stderr);
 }
 
-// Extensions we enable for our own use and must not report to the guest,
-// because the entry points they bring are not thunked for a 32-bit guest.
-// FEX_VK_HIDE_EXTENSIONS=<comma-separated names> removes extensions from what
-// the guest is allowed to see, on top of the ones we enable internally.
-//
-// This exists as a bisection tool. When a title faults inside the driver there
-// is no way to tell from the outside which extension's data we are marshalling
-// wrongly, and rebuilding the thunk per hypothesis is far too slow. Hiding one
-// makes the client take its fallback path, so a fault that disappears names the
-// culprit.
-static const std::vector<std::string>& ExtraHiddenExtensions() {
-  static const std::vector<std::string> List = [] {
-    std::vector<std::string> Ret;
-    const char* Env = getenv("FEX_VK_HIDE_EXTENSIONS");
-    if (!Env) {
-      return Ret;
-    }
-    std::string_view Rest {Env};
-    while (!Rest.empty()) {
-      auto Comma = Rest.find(',');
-      auto Name = Rest.substr(0, Comma);
-      if (!Name.empty()) {
-        Ret.emplace_back(Name);
-      }
-      if (Comma == std::string_view::npos) {
-        break;
-      }
-      Rest.remove_prefix(Comma + 1);
-    }
-    return Ret;
-  }();
-  return List;
-}
-
-static bool IsInternalOnlyExtension(std::string_view Name) {
-  if (Name == VK_KHR_MAP_MEMORY_2_EXTENSION_NAME || Name == VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) {
-    return true;
-  }
-
-#ifdef IS_32BIT_THUNK
-  // VK_EXT_descriptor_buffer is not marshalled correctly for a 32-bit guest.
-  // VkDescriptorDataEXT is a union whose arms are pointers, and which arm is
-  // live is decided by VkDescriptorGetInfoEXT::type, so the descriptor the
-  // driver ends up reading is assembled from guest pointers that were never
-  // widened for the ones we do not special-case.
-  //
-  // Measured with Dex (32-bit D3D11 via DXVK): with the extension advertised
-  // the GPU takes an SQC (data) read fault at an unmapped address ~40s in and
-  // the gfx ring is reset; with it hidden, none across repeated runs. DXVK
-  // gates on the extension being present, so hiding it makes it take the
-  // descriptor-set path, which is marshalled correctly.
-  //
-  // Advertising support we cannot honour is the bug; this is not a per-title
-  // workaround. FEX_VK_ENABLE_DESCRIPTOR_BUFFER=1 re-enables it for whoever
-  // fixes the union repacking.
-  if (Name == VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME && !getenv("FEX_VK_ENABLE_DESCRIPTOR_BUFFER")) {
-    return true;
-  }
-#endif
-
-  for (const auto& Hidden : ExtraHiddenExtensions()) {
-    if (Name == Hidden) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool DeviceSupportsPlacedMaps(VkPhysicalDevice PhysicalDevice) {
   uint32_t Count = 0;
   if (LDR_PTR(vkEnumerateDeviceExtensionProperties)(PhysicalDevice, nullptr, &Count, nullptr) != VK_SUCCESS || !Count) {
@@ -1749,6 +1681,155 @@ VkResult fexfn_impl_libvulkan_vkGetPipelineCacheData(VkDevice device, VkPipeline
 
 #endif
 
+// Extensions we enable internally (32-bit placed maps) or whose entry points
+// are not yet present in libvulkan_interface.cpp (e.g. Vulkan 1.4.345+ / Mesa
+// 26.3+ extensions such as VK_EXT_descriptor_heap and
+// VK_KHR_device_address_commands). Advertising an extension whose commands
+// return nullptr from vkGetDeviceProcAddr causes modern DXVK / vkd3d-proton
+// (Proton - Experimental) to jump to 0x0 during device init.
+//
+// FEX_VK_HIDE_EXTENSIONS=<comma-separated names> hides additional extensions on
+// both 32-bit and 64-bit guests for bisection; FEX_VK_ALLOW_UNTHUNKED_EXTENSIONS=1
+// bypasses the unthunked-extension filter when bringing up new thunk entries.
+static const std::vector<std::string>& ExtraHiddenExtensions() {
+  static const std::vector<std::string> List = [] {
+    std::vector<std::string> Ret;
+    const char* Env = getenv("FEX_VK_HIDE_EXTENSIONS");
+    if (!Env) {
+      return Ret;
+    }
+    std::string_view Rest {Env};
+    while (!Rest.empty()) {
+      auto Comma = Rest.find(',');
+      auto Name = Rest.substr(0, Comma);
+      if (!Name.empty()) {
+        Ret.emplace_back(Name);
+      }
+      if (Comma == std::string_view::npos) {
+        break;
+      }
+      Rest.remove_prefix(Comma + 1);
+    }
+    return Ret;
+  }();
+  return List;
+}
+
+static bool AllowUnthunkedExtensions() {
+  static const bool Allow = getenv("FEX_VK_ALLOW_UNTHUNKED_EXTENSIONS") != nullptr;
+  return Allow;
+}
+
+static bool IsHiddenDeviceExtension(std::string_view Name) {
+  using namespace std::string_view_literals;
+
+#ifdef IS_32BIT_THUNK
+  if (Name == VK_KHR_MAP_MEMORY_2_EXTENSION_NAME || Name == VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) {
+    return true;
+  }
+
+  // VK_EXT_descriptor_buffer is not marshalled correctly for a 32-bit guest:
+  // VkDescriptorDataEXT is a union whose pointer arms depend on
+  // VkDescriptorGetInfoEXT::type. FEX_VK_ENABLE_DESCRIPTOR_BUFFER=1 re-enables
+  // it when testing union repacking.
+  if (Name == VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME && !getenv("FEX_VK_ENABLE_DESCRIPTOR_BUFFER")) {
+    return true;
+  }
+
+  if (!AllowUnthunkedExtensions()) {
+    static constexpr std::string_view UnthunkedOn32Bit[] = {
+      "VK_KHR_pipeline_binary"sv,
+      "VK_EXT_present_timing"sv,
+      "VK_AMD_anti_lag"sv,
+      "VK_EXT_shader_object"sv,
+      "VK_EXT_device_fault"sv,
+      "VK_KHR_acceleration_structure"sv,
+      "VK_KHR_ray_tracing_pipeline"sv,
+      "VK_KHR_video_queue"sv,
+      "VK_KHR_video_decode_queue"sv,
+      "VK_KHR_video_encode_queue"sv,
+      "VK_KHR_pipeline_executable_properties"sv,
+    };
+    for (auto Ext : UnthunkedOn32Bit) {
+      if (Name == Ext) {
+        return true;
+      }
+    }
+  }
+#endif
+
+  if (!AllowUnthunkedExtensions()) {
+    static constexpr std::string_view UnthunkedDeviceExtensions[] = {
+      "VK_EXT_descriptor_heap"sv,
+      "VK_KHR_device_address_commands"sv,
+      "VK_KHR_device_fault"sv,
+      "VK_EXT_cooperative_matrix_maintenance1"sv,
+      "VK_EXT_primitive_restart_index"sv,
+      "VK_AMD_gpa_interface"sv,
+      "VK_AMDX_shader_enqueue"sv,
+      "VK_KHR_object_refresh"sv,
+      "VK_ARM_scheduling_controls"sv,
+      "VK_ARM_data_graph_instruction_set_tosa"sv,
+      "VK_ARM_shader_instrumentation"sv,
+      "VK_ARM_data_graph_optical_flow"sv,
+      "VK_NV_cuda_kernel_launch"sv,
+      "VK_NV_low_latency"sv,
+    };
+    for (auto Ext : UnthunkedDeviceExtensions) {
+      if (Name == Ext) {
+        return true;
+      }
+    }
+  }
+
+  for (const auto& Hidden : ExtraHiddenExtensions()) {
+    if (Name == Hidden) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static VkResult FEXFN_IMPL(vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice a_0, const char* a_1, uint32_t* a_2,
+                                                                 guest_layout<VkExtensionProperties*> a_3) {
+  uint32_t HostCount = 0;
+  auto Ret = LDR_PTR(vkEnumerateDeviceExtensionProperties)(a_0, a_1, &HostCount, nullptr);
+  if (Ret != VK_SUCCESS || !HostCount) {
+    if (a_2) {
+      *a_2 = 0;
+    }
+    return Ret;
+  }
+
+  std::vector<VkExtensionProperties> All(HostCount);
+  Ret = LDR_PTR(vkEnumerateDeviceExtensionProperties)(a_0, a_1, &HostCount, All.data());
+  if (Ret != VK_SUCCESS) {
+    return Ret;
+  }
+
+  std::vector<VkExtensionProperties> Visible;
+  Visible.reserve(HostCount);
+  for (uint32_t i = 0; i < HostCount; ++i) {
+    if (!IsHiddenDeviceExtension(All[i].extensionName)) {
+      Visible.push_back(All[i]);
+    }
+  }
+
+  if (!a_3.get_pointer()) {
+    *a_2 = static_cast<uint32_t>(Visible.size());
+    return VK_SUCCESS;
+  }
+
+  const uint32_t Room = *a_2;
+  const uint32_t Written = std::min<uint32_t>(Room, static_cast<uint32_t>(Visible.size()));
+  auto* Guest = a_3.get_pointer();
+  for (uint32_t i = 0; i < Written; ++i) {
+    Guest[i] = to_guest(to_host_layout(Visible[i]));
+  }
+  *a_2 = Written;
+  return Written < Visible.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
 // Single-source list of custom_host_impl functions whose ONLY safe caller is
 // their fexfn_impl_* wrapper because the wrapper DEFUSES a guest function
 // pointer the application always supplies (a debug-callback pointer inside the
@@ -1973,6 +2054,12 @@ static PFN_vkVoidFunction FEXFN_IMPL(vkGetInstanceProcAddr)(VkInstance a_0, cons
 
   if (!SetupInstance && a_0) {
     DoSetupWithInstance(a_0);
+  }
+
+  if (a_1 && std::string_view {a_1} == "vkEnumerateDeviceExtensionProperties") {
+    return LDR_PTR(vkGetInstanceProcAddr)(a_0, a_1)
+      ? (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkEnumerateDeviceExtensionProperties
+      : nullptr;
   }
 
   // Check for functions with custom implementations first
@@ -5089,49 +5176,6 @@ VkResult fexfn_impl_libvulkan_vkQueueBindSparse(VkQueue a_0, uint32_t a_1, guest
   }
 
   return LDR_PTR(vkQueueBindSparse)(a_0, a_1, Scratch.Infos.data(), a_3);
-}
-
-// Hide the extensions we enable for our own use. Reported unconditionally
-// rather than only after vkCreateDevice, because DXVK queries the list before
-// creating the device and decides then what it will call.
-VkResult fexfn_impl_libvulkan_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice a_0, const char* a_1, uint32_t* a_2,
-                                                                   guest_layout<VkExtensionProperties*> a_3) {
-  uint32_t HostCount = 0;
-  auto Ret = LDR_PTR(vkEnumerateDeviceExtensionProperties)(a_0, a_1, &HostCount, nullptr);
-  if (Ret != VK_SUCCESS || !HostCount) {
-    if (a_2) {
-      *a_2 = 0;
-    }
-    return Ret;
-  }
-
-  std::vector<VkExtensionProperties> All(HostCount);
-  Ret = LDR_PTR(vkEnumerateDeviceExtensionProperties)(a_0, a_1, &HostCount, All.data());
-  if (Ret != VK_SUCCESS) {
-    return Ret;
-  }
-
-  std::vector<VkExtensionProperties> Visible;
-  Visible.reserve(HostCount);
-  for (uint32_t i = 0; i < HostCount; ++i) {
-    if (!IsInternalOnlyExtension(All[i].extensionName)) {
-      Visible.push_back(All[i]);
-    }
-  }
-
-  if (!a_3.get_pointer()) {
-    *a_2 = static_cast<uint32_t>(Visible.size());
-    return VK_SUCCESS;
-  }
-
-  const uint32_t Room = *a_2;
-  const uint32_t Written = std::min<uint32_t>(Room, static_cast<uint32_t>(Visible.size()));
-  auto* Guest = a_3.get_pointer();
-  for (uint32_t i = 0; i < Written; ++i) {
-    Guest[i] = to_guest(to_host_layout(Visible[i]));
-  }
-  *a_2 = Written;
-  return Written < Visible.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------
