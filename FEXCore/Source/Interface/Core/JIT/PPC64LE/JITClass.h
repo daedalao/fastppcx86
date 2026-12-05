@@ -648,6 +648,76 @@ private:
     return ID < SpinCollapseBranchSigned.size() && SpinCollapseBranchSigned[ID];
   }
 
+  // FEX_SPINHINT_MODE picks what a hinted spin region's backedge and exit
+  // edges emit. Read once at JIT init and hashed into the code-cache key
+  // (CodeCache.cpp). FEX_DISABLESPINLOOPHINT=1 still turns all of it off.
+  //   delayed (default) backedge counts iterations in Frame->SpinHintCount and
+  //                     executes `or 31,31,31` only from FEX_SPINHINT_DELAY
+  //                     (default 64) on; exits zero the count, and emit
+  //                     `or 6,6,6` only if it had reached the delay. Short
+  //                     waits keep full priority and see a hand-off sooner.
+  //   verylow           backedge `or 31,31,31`; exits `or 6,6,6` (the
+  //                     behaviour before delayed became the default)
+  //   low               backedge `or 1,1,1`;    exits `or 6,6,6`
+  //   dip               backedge `mfspr TMP1,896; or 31,31,31; isync; lwsync;
+  //                     isync; mtspr 896,TMP1` (priority never stays lowered);
+  //                     exits emit nothing
+  // Both hint sites sit after the edge's branch condition was consumed, so
+  // TMP1 and cr7 are free there (EmitSuspendInterruptCheck uses TMP1 too).
+  enum class SpinHintModeType : uint8_t { VeryLow, Low, Delayed, Dip };
+  SpinHintModeType SpinHintMode {SpinHintModeType::Delayed};
+  uint32_t SpinHintDelay {64};
+
+  void EmitSpinBackedgeHint() {
+    switch (SpinHintMode) {
+    case SpinHintModeType::VeryLow: smt_very_low_priority(); break;
+    case SpinHintModeType::Low: smt_low_priority(); break;
+    case SpinHintModeType::Delayed: {
+      constexpr int16_t CountOff = static_cast<int16_t>(offsetof(FEXCore::Core::CpuStateFrame, SpinHintCount));
+      PPC64Emitter::Label Skip {};
+      lwz(TMP1, CountOff, STATE);
+      addi(TMP1, TMP1, 1);
+      stw(TMP1, CountOff, STATE);
+      cmplwi(cr(7), TMP1, static_cast<uint16_t>(SpinHintDelay));
+      // BO=12 (branch if set), BI=28 (cr7.LT): still below the delay.
+      constexpr PPC64Emitter::Cond CC_ULT_CR7 {12, 28};
+      bc(CC_ULT_CR7, &Skip);
+      smt_very_low_priority();
+      Bind(&Skip);
+      break;
+    }
+    case SpinHintModeType::Dip:
+      mfspr(TMP1, 896);
+      smt_very_low_priority();
+      isync();
+      lwsync();
+      isync();
+      mtspr(896, TMP1);
+      break;
+    }
+  }
+  void EmitSpinExitHint() {
+    switch (SpinHintMode) {
+    case SpinHintModeType::Dip: return;
+    case SpinHintModeType::Delayed: {
+      // Restore only if the wait got far enough to lower the priority: `or 6,6,6`
+      // costs ~4 ns even when it changes nothing, and most waits are short.
+      constexpr int16_t CountOff = static_cast<int16_t>(offsetof(FEXCore::Core::CpuStateFrame, SpinHintCount));
+      PPC64Emitter::Label Skip {};
+      lwz(TMP1, CountOff, STATE);
+      cmplwi(cr(7), TMP1, static_cast<uint16_t>(SpinHintDelay));
+      li(TMP1, 0);
+      stw(TMP1, CountOff, STATE);
+      constexpr PPC64Emitter::Cond CC_ULT_CR7 {12, 28};
+      bc(CC_ULT_CR7, &Skip);
+      smt_medium_low_priority();
+      Bind(&Skip);
+      return;
+    }
+    default: smt_medium_low_priority(); return;
+    }
+  }
+
   // Emit the priority hint (if any) for the edge CurrentBlockID -> Target.
   // Called immediately before the branch instruction so the hint executes
   // exactly when the edge is taken.
@@ -659,7 +729,7 @@ private:
     const auto Key = SpinEdgeKey(CurrentBlockID, To);
     for (const auto Edge : SpinBackedges) {
       if (Edge == Key) {
-        smt_very_low_priority();
+        EmitSpinBackedgeHint();
         return;
       }
     }
@@ -667,7 +737,7 @@ private:
       if (Edge == Key) {
         // Back to medium-low (3), the Linux default the region was entered
         // at, not medium (4): see the hint emitters in Emitter.h.
-        smt_medium_low_priority();
+        EmitSpinExitHint();
         return;
       }
     }

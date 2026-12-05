@@ -521,6 +521,13 @@ uint64_t ComputeCodeCacheConfigId() {
       HASH_OPT(DISABLESPINLOOPHINT);
       const char* HintAnyEnv = getenv("FEX_SPINHINT_ANYLOOP");
       Hasher.Add(static_cast<uint64_t>(HintAnyEnv && HintAnyEnv[0] == '1'));
+      // FEX_SPINHINT_MODE / FEX_SPINHINT_DELAY change the bytes emitted on
+      // hinted backedges and exits; hash the raw strings (GIT_HASH above
+      // covers a change of the built-in default).
+      const char* HintModeEnv = getenv("FEX_SPINHINT_MODE");
+      Hasher.Add(std::string_view {HintModeEnv ? HintModeEnv : ""});
+      const char* HintDelayEnv = getenv("FEX_SPINHINT_DELAY");
+      Hasher.Add(std::string_view {HintDelayEnv ? HintDelayEnv : ""});
       // The last three block-transfer-era switches that change emitted code and
       // were missing from this list (same gap class as the four below).
       // FEX_DEADPROLOGUE is a three-way mode (off / "trap" / "emit"), resolved

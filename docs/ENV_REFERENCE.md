@@ -5,7 +5,7 @@ separate mechanisms, and they are easy to confuse:
 
 | | Bare `getenv` switches | Config options |
 |---|---|---|
-| count | 56 | 97 |
+| count | 58 | 97 |
 | set via | environment only | environment **or** AppConfig JSON |
 | spelling | exactly as listed | `FEX_<OPTIONNAME>` |
 | tested for | **presence**, mostly — `=0` often still enables | value |
@@ -81,6 +81,8 @@ All of these change emitted code. Unless noted, presence-tested.
 | `FEX_DEADPROLOGUE` | off | `=trap` emits the dead `EmitEntryPoint` prologue behind an unconditional `tw`; `=emit` emits it for real. The methodology for proving a path unreachable. |
 | `FEX_ENTRYWATCH` | off | Emit a ring-buffer store at matching entry points. Changes emitted code. |
 | `FEX_SPINHINT_ANYLOOP` | off | Widen SMT priority hints to any loop, not just stationary polls. |
+| `FEX_SPINHINT_MODE` | `delayed` | What a detected spin loop emits. `delayed`: full priority for the first `FEX_SPINHINT_DELAY` backedges, then `or 31,31,31` (very low); exits restore `or 6,6,6` only if the wait got that far. `verylow`: very low from the first backedge (the old default). `low`: `or 1,1,1`. `dip`: a self-restoring `mfppr`/`or 31`/`mtppr` dip per backedge. **Value-tested**; an unknown value keeps the default. Hashed into the code-cache id. |
+| `FEX_SPINHINT_DELAY` | 64 | Backedges before `delayed` lowers the thread (1-65535). Hashed into the code-cache id. |
 | `FEX_PPCINLINECONST` | **ON** | PPC64 inline-constant predicates in `IREmitter` (`Interface/IR/PPC64Immediates.h`). `=0` reverts to the AArch64 `IsImmAddSub` / `IsImmLogical` tests, which reject every negative D-form immediate and accept ARM bitmasks PPC needs 4-5 instructions to rebuild. **Value-tested**: `=0` disables. Changes which operands are folded into instructions and which occupy one of five dynamic GPRs. |
 | `FEX_PPCLOGICALIMM` | **ON** | Logical-immediate lowering in `ALUOps.cpp`: rotate-and-mask forms (`rldicl`/`rldicr`/`rldimi`/`rlwinm`) for `And`/`Andn`, `andis.` plus record-form rotates for `AndWithFlags`/`TestNZ`, and the `oris`+`ori` pair in `Or`/`Xor`. `=0` reverts all of them to `LoadConstant` + a register-form op. **Value-tested**: `=0` disables. |
 
@@ -301,7 +303,8 @@ exactly the kind of data-dependent corruption that wants a field kill switch of 
 Kill switch for spin-loop SMT priority hints in the PPC64LE JIT (FEX_DISABLESPINLOOPHINT=1 turns
 them OFF). The backend detects tiny memory-polling loops (<=3 blocks, no
 stores/atomics/syscalls, at least one memory load) and emits POWER thread-priority nops: `or
-r31,r31,r31` (very low) on the spin backedge, `or r6,r6,r6` (medium-low, the Linux default) on every
+r31,r31,r31` (very low) on the spin backedge (after `FEX_SPINHINT_DELAY` backedges by default, see
+`FEX_SPINHINT_MODE`), `or r6,r6,r6` (medium-low, the Linux default) on every
 loop-exit edge plus a safety net at the dispatcher loop top. A spinning guest thread then donates its
 SMT sibling's dispatch bandwidth instead of stealing it -- measured motivation: one iteration-
 counted spin block was 25% of ALL CP2077 CPU across 19 redDispatcher workers, starving same-core

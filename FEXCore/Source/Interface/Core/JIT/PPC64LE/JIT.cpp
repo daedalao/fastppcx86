@@ -2642,6 +2642,24 @@ PPC64JITCore::PPC64JITCore(FEXCore::Context::ContextImpl* ctx,
     const char* AnyEnv = getenv("FEX_SPINHINT_ANYLOOP");
     SpinHintAnyLoop = AnyEnv && AnyEnv[0] == '1';
   }
+  // Spin-loop hint variant (default delayed, 64 backedges), see JITClass.h.
+  {
+    const char* ModeEnv = getenv("FEX_SPINHINT_MODE");
+    if (ModeEnv && ::strcmp(ModeEnv, "verylow") == 0) {
+      SpinHintMode = SpinHintModeType::VeryLow;
+    } else if (ModeEnv && ::strcmp(ModeEnv, "low") == 0) {
+      SpinHintMode = SpinHintModeType::Low;
+    } else if (ModeEnv && ::strcmp(ModeEnv, "delayed") == 0) {
+      SpinHintMode = SpinHintModeType::Delayed;
+    } else if (ModeEnv && ::strcmp(ModeEnv, "dip") == 0) {
+      SpinHintMode = SpinHintModeType::Dip;
+    }
+    const char* DelayEnv = getenv("FEX_SPINHINT_DELAY");
+    if (DelayEnv) {
+      const unsigned long D = ::strtoul(DelayEnv, nullptr, 10);
+      SpinHintDelay = static_cast<uint32_t>(D < 1 ? 1 : (D > 65535 ? 65535 : D));
+    }
+  }
 
   // Batched budget decrement for counted spin loops (contract at
   // kSpinCollapseK in JITClass.h). A real config option rather than a bare

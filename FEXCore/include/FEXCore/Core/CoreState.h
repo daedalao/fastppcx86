@@ -534,6 +534,11 @@ struct CpuStateFrame {
   // (~100ns) vs the SMT-hint cost (1 cycle).
   uint32_t PauseCount {};
 
+  // Iterations of the current hinted spin region, for the delayed spin-loop
+  // hint (FEX_SPINHINT_MODE=delayed, the default). Lives in the 4-byte pad after PauseCount,
+  // so no other offset and not sizeof(CpuStateFrame) changes.
+  uint32_t SpinHintCount {};
+
   // Pointer to the ppc64le helper-address table. JIT-emitted call sites
   // load `ld TMP1, PPC64_HelperTable_off(STATE); ld TMP1, HELPER*8(TMP1);
   // mtctr TMP1; bctrl` to reach a host C helper (SplitLockEmulate, CRC32,
@@ -550,6 +555,11 @@ struct CpuStateFrame {
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
+#ifdef ARCHITECTURE_ppc64le
+static_assert(offsetof(CpuStateFrame, SpinHintCount) == offsetof(CpuStateFrame, PauseCount) + 4 &&
+                offsetof(CpuStateFrame, SpinHintCount) + 4 == offsetof(CpuStateFrame, PPC64_HelperTable),
+              "SpinHintCount must sit in the pad after PauseCount (no layout change)");
+#endif
 static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
                                                                                             "than architecture maximum 32768");
 #ifdef ARCHITECTURE_ppc64le
