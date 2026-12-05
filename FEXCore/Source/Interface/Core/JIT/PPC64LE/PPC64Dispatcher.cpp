@@ -277,10 +277,13 @@ void PPC64Dispatcher::EmitDispatcher() {
 
     // Spin-loop SMT priority safety net: a thread can leave a hint-marked
     // spin region through a signal/suspend detour instead of a marked exit
-    // edge, arriving here still at very-low priority. Restore medium (the
-    // default) on every dispatcher-mediated entry. Architectural nop
-    // otherwise; see AnalyzeSpinLoops in JIT.cpp.
-    smt_medium_priority();
+    // edge, arriving here still at very-low priority. Put it back at
+    // medium-low, the Linux problem-state default, on every
+    // dispatcher-mediated entry. Not medium (`or 2,2,2`): that is above the
+    // default and would leave every guest thread passing through here
+    // outranking its SMT siblings until its next system call. See
+    // AnalyzeSpinLoops in JIT.cpp.
+    smt_medium_low_priority();
 
     // Load current RIP from Frame->State.rip
     int32_t rip_off = static_cast<int32_t>(offsetof(CpuStateFrame, State.rip));

@@ -665,7 +665,9 @@ private:
     }
     for (const auto Edge : SpinRestoreEdges) {
       if (Edge == Key) {
-        smt_medium_priority();
+        // Back to medium-low (3), the Linux default the region was entered
+        // at, not medium (4): see the hint emitters in Emitter.h.
+        smt_medium_low_priority();
         return;
       }
     }
