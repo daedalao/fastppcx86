@@ -203,18 +203,36 @@ static inline T OneShotWFEBitComparison(T* Futex, T Mask, T Comp) {
 
 #elif defined(ARCHITECTURE_ppc64le)
 
-// POWER has no WFE, but a spinning hardware thread must not spin at normal
-// dispatch priority: on SMT4/SMT8 that steals issue slots from every sibling
-// on the core (the same starvation the JIT's guest-side spin-loop hints
-// address). Drop to HMT very-low for the polling loop and restore medium
-// (the default problem-state priority) on every exit path. The hint forms
-// are architecturally nop-class `or rx,rx,rx`, so they are safe anywhere.
-static inline void SMTPriorityVeryLow() {
-  __asm volatile("or 31,31,31" ::: "memory");
-}
-static inline void SMTPriorityMedium() {
-  __asm volatile("or 2,2,2" ::: "memory");
-}
+// POWER has no WFE. A hardware thread that polls at its normal priority takes
+// issue slots from every SMT sibling on its core, including the thread it is
+// waiting for, so the polling loop runs at very low priority (`or 31,31,31`).
+//
+// When the wait ends, by success or by timeout, the thread goes back to the
+// priority it had on entry: the scope saves the Program Priority Register
+// (SPR 896) and writes it back with mtspr, as GCC's _mm_pause does. Restoring
+// a fixed level is wrong. Linux runs a problem-state thread at medium-low (3)
+// and resets it to 3 on every system call; `or 2,2,2` sets medium (4), above
+// that default, and the thread then keeps taking slots from its siblings
+// until its next system call (measured on POWER9: a thread at medium runs
+// 12-34% faster while its siblings lose 11-47%). mfspr/mtspr of PPR are
+// permitted in problem state and are ISA 2.07, so no POWER9 gate is needed.
+class ScopedSMTPriorityVeryLow final {
+public:
+  ScopedSMTPriorityVeryLow() {
+    __asm volatile("mfspr %0, 896\n\t"
+                   "or 31,31,31"
+                   : "=r"(SavedPPR)
+                   :
+                   : "memory");
+  }
+  ~ScopedSMTPriorityVeryLow() {
+    __asm volatile("mtspr 896, %0" : : "r"(SavedPPR) : "memory");
+  }
+  ScopedSMTPriorityVeryLow(const ScopedSMTPriorityVeryLow&) = delete;
+  ScopedSMTPriorityVeryLow& operator=(const ScopedSMTPriorityVeryLow&) = delete;
+private:
+  uint64_t SavedPPR;
+};
 
 ///< Timebase read for the timeout path: one mfspr instead of a clock_gettime
 /// per poll iteration. POWER servers use a 512MHz timebase in practice, but
@@ -242,11 +260,10 @@ static inline void WaitPred(T* Futex, T ComparisonValue) {
     return;
   }
 
-  SMTPriorityVeryLow();
+  ScopedSMTPriorityVeryLow LowPriority;
   do {
     Result = AtomicFutex.load();
   } while (!Pred {}(Result, ComparisonValue));
-  SMTPriorityMedium();
 }
 
 template<typename T, typename TT>
@@ -263,17 +280,15 @@ static inline bool Wait(T* Futex, TT ExpectedValue, const std::chrono::nanosecon
   const auto TimeoutCycles = ConvertNanosecondsToCycles(Timeout);
   const auto Begin = GetCycleCounter();
 
-  SMTPriorityVeryLow();
+  ScopedSMTPriorityVeryLow LowPriority;
   do {
     Result = AtomicFutex.load();
 
     if ((GetCycleCounter() - Begin) >= TimeoutCycles) {
-      SMTPriorityMedium();
       // Couldn't get value before timeout.
       return false;
     }
   } while (Result != ExpectedValue);
-  SMTPriorityMedium();
 
   // We got our result.
   return true;

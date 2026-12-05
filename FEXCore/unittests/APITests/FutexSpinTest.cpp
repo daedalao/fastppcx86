@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <FEXCore/Utils/SpinWaitLock.h>
 #include <catch2/catch_test_macros.hpp>
+#include <atomic>
 #include <chrono>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 constexpr auto SleepAmount = std::chrono::milliseconds(250);
 
@@ -85,3 +88,77 @@ TEST_CASE("FutexSpin-Timed-64bit") {
   // The futex spinwait needs to have slept for at /least/ the amount specified. It will always run slightly late.
   REQUIRE(std::chrono::duration_cast<std::chrono::nanoseconds>(diff) >= std::chrono::duration_cast<std::chrono::nanoseconds>(SleepAmount));
 }
+
+#ifdef ARCHITECTURE_ppc64le
+// A contended wait polls at very low SMT priority. When it ends -- because the
+// value arrived, the timeout expired, or a contended lock was taken -- the
+// thread must be back at the priority it entered with, not at a fixed level:
+// Linux runs user threads at medium-low (3), and "restoring" with `or 2,2,2`
+// left them at medium (4) until their next system call. Nothing between the
+// wait and the read may make a system call, because every system call resets
+// the priority to 3 and would hide the leak.
+namespace {
+uint64_t ThreadPriority() {
+  uint64_t PPR;
+  __asm volatile("mfspr %0, 896" : "=r"(PPR));
+  return (PPR >> 50) & 7;
+}
+
+template<typename WaitFn, typename ReleaseFn>
+std::pair<uint64_t, uint64_t> PriorityAroundContendedWait(bool EnterAtMedium, WaitFn&& Wait, ReleaseFn&& Release) {
+  std::atomic<bool> Armed {};
+  std::thread Waker([&] {
+    while (!Armed.load()) {
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Release();
+  });
+  if (EnterAtMedium) {
+    __asm volatile("or 2,2,2" ::: "memory");
+  } else {
+    __asm volatile("or 6,6,6" ::: "memory");
+  }
+  const auto Before = ThreadPriority();
+  Armed.store(true);
+  Wait();
+  const auto After = ThreadPriority();
+  Waker.join();
+  return {Before, After};
+}
+} // namespace
+
+TEST_CASE("FutexSpin-PPR-Restored") {
+  for (const bool EnterAtMedium : {false, true}) {
+    const uint64_t Entry = EnterAtMedium ? 4 : 3;
+    CAPTURE(Entry);
+
+    uint32_t Futex32 {};
+    auto [Before, After] = PriorityAroundContendedWait(
+      EnterAtMedium, [&] { FEXCore::Utils::SpinWaitLock::Wait(&Futex32, 1U); },
+      [&] { std::atomic_ref<uint32_t>(Futex32).store(1); });
+    REQUIRE(Before == Entry);
+    CHECK(After == Entry);
+
+    Futex32 = 0;
+    bool Released {};
+    std::tie(Before, After) = PriorityAroundContendedWait(
+      EnterAtMedium, [&] { Released = FEXCore::Utils::SpinWaitLock::Wait(&Futex32, 1U, std::chrono::seconds(2)); },
+      [&] { std::atomic_ref<uint32_t>(Futex32).store(1); });
+    REQUIRE(Released);
+    CHECK(After == Entry);
+
+    uint64_t Futex64 {};
+    bool TimedOut {};
+    std::tie(Before, After) = PriorityAroundContendedWait(
+      EnterAtMedium, [&] { TimedOut = !FEXCore::Utils::SpinWaitLock::Wait(&Futex64, 1UL, std::chrono::milliseconds(2)); }, [] {});
+    REQUIRE(TimedOut);
+    CHECK(After == Entry);
+
+    uint32_t Lock {1};
+    std::tie(Before, After) = PriorityAroundContendedWait(
+      EnterAtMedium, [&] { FEXCore::Utils::SpinWaitLock::lock(&Lock); }, [&] { FEXCore::Utils::SpinWaitLock::unlock(&Lock); });
+    FEXCore::Utils::SpinWaitLock::unlock(&Lock);
+    CHECK(After == Entry);
+  }
+}
+#endif
