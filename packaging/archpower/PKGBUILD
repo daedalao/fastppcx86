@@ -31,7 +31,7 @@
 pkgname=fastppcx86
 # Placeholder: pkgver() below recomputes this from the checkout at build time.
 # The committed value tracks the last metadata refresh so .SRCINFO is not stale.
-pkgver=r14884.211e31a
+pkgver=r15288.6031c02
 pkgrel=1
 pkgdesc='Fast x86 and x86-64 emulation for 64-bit POWER'
 arch=('powerpc64le')
@@ -68,6 +68,7 @@ depends=(
   'wayland'             # libwayland-client.so.0 (WaylandClient thunk)
   'libx11'              # libX11.so.6, dlopen'd by ThunkLibs X11Manager
   'libxcb'              # libxcb.so.1, likewise
+  'libxrandr'           # X11/extensions/Xrandr.h, needed by vulkan
 )
 makedepends=(
   'clang'          # FEX refuses to build with GCC (hard FATAL_ERROR in CMakeLists);
@@ -92,6 +93,7 @@ makedepends=(
   # 64-bit guest stub libraries.
   'x86_64-pc-linux-gnu-gcc'
   'x86_64-pc-linux-gnu-glibc'
+  'x86_64-pc-linux-gnu-libatomic'
 )
 optdepends=(
   'squashfuse: mount squashfs x86-64 RootFS images'
@@ -128,7 +130,7 @@ source=(
   'xxhash::git+https://github.com/Cyan4973/xxHash.git'
   'range-v3::git+https://github.com/ericniebler/range-v3.git'
   'unordered_dense::git+https://github.com/martinus/unordered_dense.git'
-  'jemalloc_glibc::git+https://github.com/FEX-Emu/jemalloc.git'
+  'jemalloc_glibc::git+https://github.com/daedalao/jemalloc'
   'rpmalloc::git+https://github.com/FEX-Emu/rpmalloc.git'
   'cpp-optparse::git+https://github.com/Sonicadvance1/cpp-optparse.git'
   'vulkan-headers::git+https://github.com/KhronosGroup/Vulkan-Headers.git'
